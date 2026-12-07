@@ -1,0 +1,25 @@
+{
+  "name": "daijiro-tasks",
+  "private": true,
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "description": "Gerenciador minimalista de tarefas e hábitos em linguagem natural para Linux",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "test": "node --test src/naturalParser.test.ts",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource/vt323": "^5.3.1",
+    "@tauri-apps/api": "^2.2.0",
+    "chrono-node": "^2.10.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

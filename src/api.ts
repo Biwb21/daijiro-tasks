@@ -1,0 +1,107 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppConfig,
+  CreateHabitInput,
+  CreateProjectInput,
+  CreateTaskInput,
+  Habit,
+  ImportMode,
+  ParsedLongText,
+  Project,
+  Store,
+  Task,
+  ToggleTaskResult,
+  UpdateProjectInput,
+} from "./types";
+
+export async function loadConfig(): Promise<AppConfig> {
+  return invoke<AppConfig>("load_config");
+}
+
+export async function saveConfig(config: AppConfig): Promise<void> {
+  return invoke<void>("save_config", { config });
+}
+
+export async function testConnection(config: AppConfig): Promise<string> {
+  return invoke<string>("test_connection", { config });
+}
+
+export async function getStore(): Promise<Store> {
+  return invoke<Store>("get_store");
+}
+
+export async function createTask(input: CreateTaskInput): Promise<Task> {
+  return invoke<Task>("create_task", { input });
+}
+
+export async function createTasksBatch(
+  inputs: CreateTaskInput[]
+): Promise<Task[]> {
+  return invoke<Task[]>("create_tasks_batch", { inputs });
+}
+
+export async function updateTask(task: Task): Promise<Task> {
+  return invoke<Task>("update_task", { task });
+}
+
+export async function deleteTask(id: string): Promise<void> {
+  return invoke<void>("delete_task", { id });
+}
+
+export async function toggleTask(id: string): Promise<ToggleTaskResult> {
+  return invoke<ToggleTaskResult>("toggle_task", { id });
+}
+
+export async function clearCompletedTasks(): Promise<number> {
+  return invoke<number>("clear_completed_tasks");
+}
+
+export async function createProject(
+  input: CreateProjectInput
+): Promise<Project> {
+  return invoke<Project>("create_project", { input });
+}
+
+export async function updateProject(
+  input: UpdateProjectInput
+): Promise<Project> {
+  return invoke<Project>("update_project", { input });
+}
+
+export async function deleteProject(id: string): Promise<void> {
+  return invoke<void>("delete_project", { id });
+}
+
+export async function createHabit(input: CreateHabitInput): Promise<Habit> {
+  return invoke<Habit>("create_habit", { input });
+}
+
+export async function updateHabit(habit: Habit): Promise<Habit> {
+  return invoke<Habit>("update_habit", { habit });
+}
+
+export async function deleteHabit(id: string): Promise<void> {
+  return invoke<void>("delete_habit", { id });
+}
+
+export async function logHabit(
+  habitId: string,
+  date: string,
+  value: number
+): Promise<Habit> {
+  return invoke<Habit>("log_habit", { habitId, date, value });
+}
+
+export async function parseLongText(
+  texto: string,
+  modo: ImportMode,
+  dataInicio: string | null,
+  destino: string
+): Promise<ParsedLongText> {
+  return invoke<ParsedLongText>("parse_long_text", {
+    texto,
+    modo,
+    dataInicio,
+    destino,
+  });
+}

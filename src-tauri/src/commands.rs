@@ -1,0 +1,673 @@
+use std::collections::HashMap;
+
+use chrono::{Datelike, Duration, Local, Months, NaiveDate, Utc, Weekday};
+use tauri::AppHandle;
+use uuid::Uuid;
+
+use crate::error::AppError;
+use crate::llm::{self, LongTextRequest};
+use crate::models::{
+    AppConfig, CreateHabitInput, CreateProjectInput, CreateTaskInput, Habit, ParsedLongText,
+    Project, Store, Subtask, Task, ToggleTaskResult, UpdateProjectInput,
+};
+use crate::prompt::{
+    build_long_text_prompt, normalize_date, normalize_recurrence, normalize_time,
+    parse_long_text_response,
+};
+use crate::storage;
+
+const PROJECT_PALETTE: &[&str] = &[
+    "#8ea6cc", "#79a7e3", "#69c991", "#d9a857", "#e07a7a", "#a796d9", "#5fb8c7", "#d99564",
+];
+
+#[tauri::command]
+pub fn load_config(app: AppHandle) -> Result<AppConfig, AppError> {
+    storage::load_config(&app)
+}
+
+#[tauri::command]
+pub fn save_config(app: AppHandle, config: AppConfig) -> Result<(), AppError> {
+    storage::save_config(&app, &config)
+}
+
+#[tauri::command]
+pub async fn test_connection(config: AppConfig) -> Result<String, AppError> {
+    let provider = llm::create_provider(&config)?;
+    provider.test_connection().await
+}
+
+#[tauri::command]
+pub fn get_store(app: AppHandle) -> Result<Store, AppError> {
+    storage::load_store(&app)
+}
+
+fn build_task_from_input(input: CreateTaskInput) -> Result<Task, AppError> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err(AppError::Validation(
+            "O título da tarefa não pode estar vazio.".to_string(),
+        ));
+    }
+
+    let priority = match input.priority {
+        1..=4 => input.priority,
+        _ => 4,
+    };
+
+    let subtasks: Vec<Subtask> = input
+        .subtasks
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|t| Subtask {
+            id: Uuid::new_v4().to_string(),
+            title: t,
+            completed: false,
+        })
+        .collect();
+
+    Ok(Task {
+        id: Uuid::new_v4().to_string(),
+        title,
+        notes: input
+            .notes
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty()),
+        due_date: normalize_date(input.due_date),
+        due_time: normalize_time(input.due_time),
+        project_id: input.project_id.filter(|p| !p.trim().is_empty()),
+        priority,
+        recurrence: normalize_recurrence(input.recurrence),
+        completed: false,
+        completed_at: None,
+        subtasks,
+        created_at: Utc::now().to_rfc3339(),
+    })
+}
+
+#[tauri::command]
+pub fn create_task(app: AppHandle, input: CreateTaskInput) -> Result<Task, AppError> {
+    let mut store = storage::load_store(&app)?;
+    let task = build_task_from_input(input)?;
+    store.tasks.push(task.clone());
+    storage::save_store(&app, &store)?;
+    Ok(task)
+}
+
+#[tauri::command]
+pub fn create_tasks_batch(
+    app: AppHandle,
+    inputs: Vec<CreateTaskInput>,
+) -> Result<Vec<Task>, AppError> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut store = storage::load_store(&app)?;
+    let mut created = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let task = build_task_from_input(input)?;
+        store.tasks.push(task.clone());
+        created.push(task);
+    }
+    storage::save_store(&app, &store)?;
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn update_task(app: AppHandle, mut task: Task) -> Result<Task, AppError> {
+    task.title = task.title.trim().to_string();
+    if task.title.is_empty() {
+        return Err(AppError::Validation(
+            "O título da tarefa não pode estar vazio.".to_string(),
+        ));
+    }
+    task.due_date = normalize_date(task.due_date);
+    task.due_time = normalize_time(task.due_time);
+    task.priority = match task.priority {
+        1..=4 => task.priority,
+        _ => 4,
+    };
+    task.recurrence = normalize_recurrence(task.recurrence);
+    task.notes = task
+        .notes
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+
+    let mut store = storage::load_store(&app)?;
+    let slot = store
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == task.id)
+        .ok_or_else(|| AppError::Validation("Tarefa não encontrada.".to_string()))?;
+    *slot = task.clone();
+    storage::save_store(&app, &store)?;
+    Ok(task)
+}
+
+#[tauri::command]
+pub fn delete_task(app: AppHandle, id: String) -> Result<(), AppError> {
+    let mut store = storage::load_store(&app)?;
+    store.tasks.retain(|t| t.id != id);
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
+fn compute_next_occurrence(base: NaiveDate, rule: &str) -> NaiveDate {
+    match rule {
+        "daily" => base + Duration::days(1),
+        "weekdays" => {
+            let mut next = base + Duration::days(1);
+            while matches!(next.weekday(), Weekday::Sat | Weekday::Sun) {
+                next += Duration::days(1);
+            }
+            next
+        }
+        "weekly" => base + Duration::days(7),
+        "monthly" => base
+            .checked_add_months(Months::new(1))
+            .unwrap_or(base + Duration::days(30)),
+        "weekly:mon" | "weekly:tue" | "weekly:wed" | "weekly:thu" | "weekly:fri"
+        | "weekly:sat" | "weekly:sun" => {
+            let target = match rule {
+                "weekly:mon" => Weekday::Mon,
+                "weekly:tue" => Weekday::Tue,
+                "weekly:wed" => Weekday::Wed,
+                "weekly:thu" => Weekday::Thu,
+                "weekly:fri" => Weekday::Fri,
+                "weekly:sat" => Weekday::Sat,
+                _ => Weekday::Sun,
+            };
+            let base_num = base.weekday().num_days_from_monday() as i64;
+            let target_num = target.num_days_from_monday() as i64;
+            let mut delta = (target_num - base_num).rem_euclid(7);
+            if delta == 0 {
+                delta = 7;
+            }
+            base + Duration::days(delta)
+        }
+        _ => base + Duration::days(1),
+    }
+}
+
+#[tauri::command]
+pub fn toggle_task(app: AppHandle, id: String) -> Result<ToggleTaskResult, AppError> {
+    let mut store = storage::load_store(&app)?;
+    let task = store
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AppError::Validation("Tarefa não encontrada.".to_string()))?;
+
+    let mut rescheduled_to: Option<String> = None;
+
+    if !task.completed {
+        if let Some(rule) = task.recurrence.clone() {
+            let today = Local::now().date_naive();
+            let current_due = task
+                .due_date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            // Usa a maior data entre a data da tarefa e hoje para evitar ficar presa no passado
+            let base = match current_due {
+                Some(d) if d >= today => d,
+                _ => today,
+            };
+            let next_date = compute_next_occurrence(base, &rule);
+            let next_iso = next_date.format("%Y-%m-%d").to_string();
+
+            task.due_date = Some(next_iso.clone());
+            task.completed = false;
+            task.completed_at = None;
+            for sub in &mut task.subtasks {
+                sub.completed = false;
+            }
+            rescheduled_to = Some(next_iso);
+        } else {
+            task.completed = true;
+            task.completed_at = Some(Utc::now().to_rfc3339());
+        }
+    } else {
+        task.completed = false;
+        task.completed_at = None;
+    }
+
+    let updated = task.clone();
+    storage::save_store(&app, &store)?;
+    Ok(ToggleTaskResult {
+        task: updated,
+        rescheduled_to,
+    })
+}
+
+#[tauri::command]
+pub fn clear_completed_tasks(app: AppHandle) -> Result<usize, AppError> {
+    let mut store = storage::load_store(&app)?;
+    let before = store.tasks.len();
+    store.tasks.retain(|t| !t.completed);
+    let removed = before.saturating_sub(store.tasks.len());
+    storage::save_store(&app, &store)?;
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn create_project(app: AppHandle, input: CreateProjectInput) -> Result<Project, AppError> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::Validation(
+            "O nome do projeto não pode estar vazio.".to_string(),
+        ));
+    }
+
+    let mut store = storage::load_store(&app)?;
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&name))
+    {
+        return Ok(existing.clone());
+    }
+
+    let color = input
+        .color
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| {
+            PROJECT_PALETTE[store.projects.len() % PROJECT_PALETTE.len()].to_string()
+        });
+
+    let project = Project {
+        id: Uuid::new_v4().to_string(),
+        name,
+        color,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    store.projects.push(project.clone());
+    storage::save_store(&app, &store)?;
+    Ok(project)
+}
+
+#[tauri::command]
+pub fn update_project(app: AppHandle, input: UpdateProjectInput) -> Result<Project, AppError> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::Validation(
+            "O nome do projeto não pode estar vazio.".to_string(),
+        ));
+    }
+
+    let mut store = storage::load_store(&app)?;
+    let project = store
+        .projects
+        .iter_mut()
+        .find(|p| p.id == input.id)
+        .ok_or_else(|| AppError::Validation("Projeto não encontrado.".to_string()))?;
+
+    project.name = name;
+    if let Some(color) = input.color.filter(|c| !c.trim().is_empty()) {
+        project.color = color;
+    }
+
+    let updated = project.clone();
+    storage::save_store(&app, &store)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn delete_project(app: AppHandle, id: String) -> Result<(), AppError> {
+    let mut store = storage::load_store(&app)?;
+    store.projects.retain(|p| p.id != id);
+    for task in &mut store.tasks {
+        if task.project_id.as_deref() == Some(id.as_str()) {
+            task.project_id = None;
+        }
+    }
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
+fn sanitize_habit_fields(
+    name: String,
+    description: Option<String>,
+    icon: String,
+    color: String,
+    frequency_mode: String,
+    days_of_week: Vec<u8>,
+    measure_type: String,
+    target: Option<f64>,
+    unit: Option<String>,
+    reminder_time: Option<String>,
+) -> Result<
+    (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Vec<u8>,
+        String,
+        Option<f64>,
+        Option<String>,
+        Option<String>,
+    ),
+    AppError,
+> {
+    let clean_name = name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err(AppError::Validation(
+            "O nome do hábito não pode estar vazio.".to_string(),
+        ));
+    }
+
+    let clean_desc = description
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty());
+
+    let clean_icon = {
+        let ic = icon.trim();
+        if ic.is_empty() {
+            "check".to_string()
+        } else {
+            ic.to_string()
+        }
+    };
+
+    let clean_color = {
+        let c = color.trim();
+        if c.is_empty() {
+            "#62b882".to_string()
+        } else {
+            c.to_string()
+        }
+    };
+
+    let clean_freq = match frequency_mode.trim().to_lowercase().as_str() {
+        "daily" => "daily".to_string(),
+        "weekdays" => "weekdays".to_string(),
+        _ => "custom".to_string(),
+    };
+
+    let mut clean_days: Vec<u8> = match clean_freq.as_str() {
+        "daily" => vec![0, 1, 2, 3, 4, 5, 6],
+        "weekdays" => vec![0, 1, 2, 3, 4],
+        _ => days_of_week.into_iter().filter(|d| *d <= 6).collect(),
+    };
+    clean_days.sort_unstable();
+    clean_days.dedup();
+    if clean_days.is_empty() {
+        clean_days = vec![0, 1, 2, 3, 4, 5, 6];
+    }
+
+    let clean_measure = match measure_type.trim().to_lowercase().as_str() {
+        "counter" => "counter".to_string(),
+        "duration" => "duration".to_string(),
+        "value" => "value".to_string(),
+        _ => "boolean".to_string(),
+    };
+
+    let clean_target = match clean_measure.as_str() {
+        "boolean" => Some(1.0),
+        "counter" => Some(
+            target
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(3.0),
+        ),
+        "duration" => Some(
+            target
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(30.0),
+        ),
+        "value" => Some(
+            target
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0),
+        ),
+        _ => Some(1.0),
+    };
+
+    let clean_unit = match clean_measure.as_str() {
+        "duration" => Some(
+            unit.map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "min".to_string()),
+        ),
+        "value" => unit
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty()),
+        _ => None,
+    };
+
+    let clean_reminder = normalize_time(reminder_time);
+
+    Ok((
+        clean_name,
+        clean_desc,
+        clean_icon,
+        clean_color,
+        clean_freq,
+        clean_days,
+        clean_measure,
+        clean_target,
+        clean_unit,
+        clean_reminder,
+    ))
+}
+
+#[tauri::command]
+pub fn create_habit(app: AppHandle, input: CreateHabitInput) -> Result<Habit, AppError> {
+    let (
+        name,
+        description,
+        icon,
+        color,
+        frequency_mode,
+        days_of_week,
+        measure_type,
+        target,
+        unit,
+        reminder_time,
+    ) = sanitize_habit_fields(
+        input.name,
+        input.description,
+        input.icon,
+        input.color,
+        input.frequency_mode,
+        input.days_of_week,
+        input.measure_type,
+        input.target,
+        input.unit,
+        input.reminder_time,
+    )?;
+
+    let mut store = storage::load_store(&app)?;
+    let habit = Habit {
+        id: Uuid::new_v4().to_string(),
+        name,
+        description,
+        icon,
+        color,
+        frequency_mode,
+        days_of_week,
+        measure_type,
+        target,
+        unit,
+        reminder_time,
+        logs: HashMap::new(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    store.habits.push(habit.clone());
+    storage::save_store(&app, &store)?;
+    Ok(habit)
+}
+
+#[tauri::command]
+pub fn update_habit(app: AppHandle, habit: Habit) -> Result<Habit, AppError> {
+    let (
+        name,
+        description,
+        icon,
+        color,
+        frequency_mode,
+        days_of_week,
+        measure_type,
+        target,
+        unit,
+        reminder_time,
+    ) = sanitize_habit_fields(
+        habit.name,
+        habit.description,
+        habit.icon,
+        habit.color,
+        habit.frequency_mode,
+        habit.days_of_week,
+        habit.measure_type,
+        habit.target,
+        habit.unit,
+        habit.reminder_time,
+    )?;
+
+    let mut store = storage::load_store(&app)?;
+    let slot = store
+        .habits
+        .iter_mut()
+        .find(|h| h.id == habit.id)
+        .ok_or_else(|| AppError::Validation("Hábito não encontrado.".to_string()))?;
+
+    slot.name = name;
+    slot.description = description;
+    slot.icon = icon;
+    slot.color = color;
+    slot.frequency_mode = frequency_mode;
+    slot.days_of_week = days_of_week;
+    slot.measure_type = measure_type;
+    slot.target = target;
+    slot.unit = unit;
+    slot.reminder_time = reminder_time;
+
+    let updated = slot.clone();
+    storage::save_store(&app, &store)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn delete_habit(app: AppHandle, id: String) -> Result<(), AppError> {
+    let mut store = storage::load_store(&app)?;
+    store.habits.retain(|h| h.id != id);
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn log_habit(
+    app: AppHandle,
+    habit_id: String,
+    date: String,
+    value: f64,
+) -> Result<Habit, AppError> {
+    let clean_date = normalize_date(Some(date)).ok_or_else(|| {
+        AppError::Validation("Data inválida para registro de hábito (use YYYY-MM-DD).".to_string())
+    })?;
+
+    if !value.is_finite() {
+        return Err(AppError::Validation(
+            "Valor numérico inválido para o hábito.".to_string(),
+        ));
+    }
+
+    let mut store = storage::load_store(&app)?;
+    let habit = store
+        .habits
+        .iter_mut()
+        .find(|h| h.id == habit_id)
+        .ok_or_else(|| AppError::Validation("Hábito não encontrado.".to_string()))?;
+
+    if value <= 0.0 {
+        habit.logs.remove(&clean_date);
+    } else {
+        let rounded = (value * 100.0).round() / 100.0;
+        habit.logs.insert(clean_date, rounded);
+    }
+
+    let updated = habit.clone();
+    storage::save_store(&app, &store)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn parse_long_text(
+    app: AppHandle,
+    texto: String,
+    modo: String,
+    data_inicio: Option<String>,
+    destino: String,
+) -> Result<ParsedLongText, AppError> {
+    let trimmed = texto.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation(
+            "Cole ou digite um texto antes de interpretar.".to_string(),
+        ));
+    }
+
+    let today = Local::now().date_naive();
+    let start_date = match data_inicio.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
+            AppError::Validation("Data de início inválida. Use o formato YYYY-MM-DD.".to_string())
+        })?,
+        _ => today,
+    };
+
+    let config = storage::load_config(&app)?;
+    let provider = llm::create_provider(&config)?;
+    let system_prompt = build_long_text_prompt(&modo, today, start_date, &destino)?;
+
+    let req = LongTextRequest {
+        texto: trimmed.to_string(),
+        modo,
+        today,
+        data_inicio: start_date,
+        destino: destino.clone(),
+        system_prompt,
+    };
+
+    let raw_response = provider.parse_long_text(&req).await?;
+    parse_long_text_response(&raw_response, &destino)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn computes_next_recurrence_dates() {
+        // Sexta 2026-12-11 -> weekdays pula para segunda 2026-12-14
+        assert_eq!(
+            compute_next_occurrence(d(2026, 12, 11), "weekdays"),
+            d(2026, 12, 14)
+        );
+        // Daily
+        assert_eq!(
+            compute_next_occurrence(d(2026, 12, 6), "daily"),
+            d(2026, 12, 7)
+        );
+        // Weekly on Monday -> next Monday
+        assert_eq!(
+            compute_next_occurrence(d(2026, 12, 7), "weekly:mon"),
+            d(2026, 12, 14)
+        );
+        // Monthly end-of-month clamping (Jan 31 -> Feb 28)
+        assert_eq!(
+            compute_next_occurrence(d(2026, 1, 31), "monthly"),
+            d(2026, 2, 28)
+        );
+    }
+
+    #[test]
+    fn legacy_store_json_without_habits_loads_cleanly() {
+        let legacy_json = r#"{"projects":[],"tasks":[]}"#;
+        let parsed: Store = serde_json::from_str(legacy_json).expect("legacy store must parse");
+        assert!(parsed.habits.is_empty());
+    }
+}
