@@ -35,6 +35,8 @@ export interface Task {
   completed: boolean;
   completed_at: string | null;
   subtasks: Subtask[];
+  sort_order?: number;
+  focused_minutes?: number;
   created_at: string;
 }
 
@@ -67,6 +69,7 @@ export interface Habit {
   unit: string | null;
   reminder_time: string | null; // HH:MM
   logs: Record<string, number>; // YYYY-MM-DD -> valor
+  sort_order?: number;
   created_at: string;
 }
 
@@ -87,6 +90,7 @@ export interface Store {
   projects: Project[];
   tasks: Task[];
   habits: Habit[];
+  daily_order?: Record<string, string[]>;
 }
 
 export interface CreateTaskInput {

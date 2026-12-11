@@ -81,6 +81,8 @@ fn build_task_from_input(input: CreateTaskInput) -> Result<Task, AppError> {
         completed: false,
         completed_at: None,
         subtasks,
+        sort_order: 0,
+        focused_minutes: 0,
         created_at: Utc::now().to_rfc3339(),
     })
 }
@@ -88,7 +90,9 @@ fn build_task_from_input(input: CreateTaskInput) -> Result<Task, AppError> {
 #[tauri::command]
 pub fn create_task(app: AppHandle, input: CreateTaskInput) -> Result<Task, AppError> {
     let mut store = storage::load_store(&app)?;
-    let task = build_task_from_input(input)?;
+    let mut task = build_task_from_input(input)?;
+    let next_order = store.tasks.iter().map(|t| t.sort_order).max().unwrap_or(0) + 1;
+    task.sort_order = next_order;
     store.tasks.push(task.clone());
     storage::save_store(&app, &store)?;
     Ok(task)
@@ -103,9 +107,12 @@ pub fn create_tasks_batch(
         return Ok(Vec::new());
     }
     let mut store = storage::load_store(&app)?;
+    let mut next_order = store.tasks.iter().map(|t| t.sort_order).max().unwrap_or(0) + 1;
     let mut created = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let task = build_task_from_input(input)?;
+        let mut task = build_task_from_input(input)?;
+        task.sort_order = next_order;
+        next_order += 1;
         store.tasks.push(task.clone());
         created.push(task);
     }
@@ -148,6 +155,11 @@ pub fn update_task(app: AppHandle, mut task: Task) -> Result<Task, AppError> {
 pub fn delete_task(app: AppHandle, id: String) -> Result<(), AppError> {
     let mut store = storage::load_store(&app)?;
     store.tasks.retain(|t| t.id != id);
+    let key = format!("task:{id}");
+    for keys in store.daily_order.values_mut() {
+        keys.retain(|k| k != &key);
+    }
+    store.daily_order.retain(|_, keys| !keys.is_empty());
     storage::save_store(&app, &store)?;
     Ok(())
 }
@@ -242,9 +254,21 @@ pub fn toggle_task(app: AppHandle, id: String) -> Result<ToggleTaskResult, AppEr
 #[tauri::command]
 pub fn clear_completed_tasks(app: AppHandle) -> Result<usize, AppError> {
     let mut store = storage::load_store(&app)?;
+    let removed_keys: std::collections::HashSet<String> = store
+        .tasks
+        .iter()
+        .filter(|t| t.completed)
+        .map(|t| format!("task:{}", t.id))
+        .collect();
     let before = store.tasks.len();
     store.tasks.retain(|t| !t.completed);
     let removed = before.saturating_sub(store.tasks.len());
+    if !removed_keys.is_empty() {
+        for keys in store.daily_order.values_mut() {
+            keys.retain(|k| !removed_keys.contains(k));
+        }
+        store.daily_order.retain(|_, keys| !keys.is_empty());
+    }
     storage::save_store(&app, &store)?;
     Ok(removed)
 }
@@ -479,6 +503,7 @@ pub fn create_habit(app: AppHandle, input: CreateHabitInput) -> Result<Habit, Ap
     )?;
 
     let mut store = storage::load_store(&app)?;
+    let next_order = store.habits.iter().map(|h| h.sort_order).max().unwrap_or(0) + 1;
     let habit = Habit {
         id: Uuid::new_v4().to_string(),
         name,
@@ -492,6 +517,7 @@ pub fn create_habit(app: AppHandle, input: CreateHabitInput) -> Result<Habit, Ap
         unit,
         reminder_time,
         logs: HashMap::new(),
+        sort_order: next_order,
         created_at: Utc::now().to_rfc3339(),
     };
     store.habits.push(habit.clone());
@@ -552,8 +578,97 @@ pub fn update_habit(app: AppHandle, habit: Habit) -> Result<Habit, AppError> {
 pub fn delete_habit(app: AppHandle, id: String) -> Result<(), AppError> {
     let mut store = storage::load_store(&app)?;
     store.habits.retain(|h| h.id != id);
+    let key = format!("habit:{id}");
+    for keys in store.daily_order.values_mut() {
+        keys.retain(|k| k != &key);
+    }
+    store.daily_order.retain(|_, keys| !keys.is_empty());
     storage::save_store(&app, &store)?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_daily_items(
+    app: AppHandle,
+    date: String,
+    ordered_keys: Vec<String>,
+) -> Result<(), AppError> {
+    let clean_date = normalize_date(Some(date)).ok_or_else(|| {
+        AppError::Validation("Data inválida para ordenação diária (use YYYY-MM-DD).".to_string())
+    })?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut clean_keys = Vec::with_capacity(ordered_keys.len());
+    for raw in ordered_keys {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            clean_keys.push(trimmed);
+        }
+    }
+
+    let mut store = storage::load_store(&app)?;
+    if clean_keys.is_empty() {
+        store.daily_order.remove(&clean_date);
+    } else {
+        store.daily_order.insert(clean_date, clean_keys);
+    }
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_tasks(app: AppHandle, ordered_ids: Vec<String>) -> Result<(), AppError> {
+    let mut store = storage::load_store(&app)?;
+    let order_map: HashMap<String, i32> = ordered_ids
+        .into_iter()
+        .enumerate()
+        .map(|(idx, id)| (id, (idx + 1) as i32))
+        .collect();
+    for task in &mut store.tasks {
+        if let Some(&ord) = order_map.get(&task.id) {
+            task.sort_order = ord;
+        }
+    }
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_habits(app: AppHandle, ordered_ids: Vec<String>) -> Result<(), AppError> {
+    let mut store = storage::load_store(&app)?;
+    let order_map: HashMap<String, i32> = ordered_ids
+        .into_iter()
+        .enumerate()
+        .map(|(idx, id)| (id, (idx + 1) as i32))
+        .collect();
+    for habit in &mut store.habits {
+        if let Some(&ord) = order_map.get(&habit.id) {
+            habit.sort_order = ord;
+        }
+    }
+    store.habits.sort_by_key(|h| h.sort_order);
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn add_task_focus_minutes(
+    app: AppHandle,
+    task_id: String,
+    minutes: u32,
+) -> Result<Task, AppError> {
+    let mut store = storage::load_store(&app)?;
+    let task = store
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == task_id)
+        .ok_or_else(|| AppError::Validation("Tarefa não encontrada.".to_string()))?;
+    if minutes > 0 {
+        task.focused_minutes = task.focused_minutes.saturating_add(minutes);
+    }
+    let updated = task.clone();
+    storage::save_store(&app, &store)?;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -665,9 +780,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_store_json_without_habits_loads_cleanly() {
-        let legacy_json = r#"{"projects":[],"tasks":[]}"#;
+    fn legacy_store_json_without_habits_or_order_loads_cleanly() {
+        let legacy_json = r#"{"projects":[],"tasks":[{"id":"t1","title":"Antiga","created_at":"2026-01-01T00:00:00Z"}]}"#;
         let parsed: Store = serde_json::from_str(legacy_json).expect("legacy store must parse");
         assert!(parsed.habits.is_empty());
+        assert!(parsed.daily_order.is_empty());
+        assert_eq!(parsed.tasks[0].sort_order, 0);
+        assert_eq!(parsed.tasks[0].focused_minutes, 0);
     }
 }

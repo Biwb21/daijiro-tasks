@@ -31,6 +31,10 @@ pub struct Task {
     pub completed_at: Option<String>,
     #[serde(default)]
     pub subtasks: Vec<Subtask>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub focused_minutes: u32,
     pub created_at: String,
 }
 
@@ -62,6 +66,8 @@ pub struct Habit {
     pub reminder_time: Option<String>, // "HH:MM"
     #[serde(default)]
     pub logs: HashMap<String, f64>, // "YYYY-MM-DD" -> valor do dia
+    #[serde(default)]
+    pub sort_order: i32,
     pub created_at: String,
 }
 
@@ -73,6 +79,8 @@ pub struct Store {
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub habits: Vec<Habit>,
+    #[serde(default)]
+    pub daily_order: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

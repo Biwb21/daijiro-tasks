@@ -26,6 +26,10 @@ pub fn run() {
             commands::update_habit,
             commands::delete_habit,
             commands::log_habit,
+            commands::reorder_daily_items,
+            commands::reorder_tasks,
+            commands::reorder_habits,
+            commands::add_task_focus_minutes,
             commands::parse_long_text,
         ])
         .run(tauri::generate_context!())

@@ -92,6 +92,28 @@ export async function logHabit(
   return invoke<Habit>("log_habit", { habitId, date, value });
 }
 
+export async function reorderDailyItems(
+  date: string,
+  orderedKeys: string[]
+): Promise<void> {
+  return invoke<void>("reorder_daily_items", { date, orderedKeys });
+}
+
+export async function reorderTasks(orderedIds: string[]): Promise<void> {
+  return invoke<void>("reorder_tasks", { orderedIds });
+}
+
+export async function reorderHabits(orderedIds: string[]): Promise<void> {
+  return invoke<void>("reorder_habits", { orderedIds });
+}
+
+export async function addTaskFocusMinutes(
+  taskId: string,
+  minutes: number
+): Promise<Task> {
+  return invoke<Task>("add_task_focus_minutes", { taskId, minutes });
+}
+
 export async function parseLongText(
   texto: string,
   modo: ImportMode,

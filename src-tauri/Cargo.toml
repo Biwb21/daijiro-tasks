@@ -1,6 +1,6 @@
 [package]
 name = "daijiro-tasks"
-version = "0.1.0"
+version = "0.2.0"
 license = "GPL-3.0-only"
 description = "Gerenciador minimalista de tarefas e hábitos em linguagem natural para Linux"
 authors = ["Daijiro Tasks"]

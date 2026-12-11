@@ -10,6 +10,8 @@ Gerenciador de tarefas e hábitos minimalista para Linux, construído com **Taur
   - **Gemini API**
   - **Ollama** (modelo local)
 - **Módulo de Hábitos:** acompanhamento diário na visão *Hoje* e em tela dedicada, com frequência personalizada por dia da semana, 32 ícones, 18 cores, lembretes locais e 4 modos de medição (**Sim/Não**, **Contador**, **Duração** e **Valor**).
+- **Blocos arrastáveis com trava cronológica:** tarefas e hábitos unificados na linha do tempo de *Hoje* e *Em breve*, com animações suaves em GPU e trava automática para horários definidos.
+- **Timer / Pomodoro integrado:** gatilho `▶` direto em hábitos de duração e tarefas, barra compacta persistente com progresso 8-bit, Modo Foco expandido, aviso sonoro 8-bit e salvamento automático dos minutos focados.
 - **Visual escuro confortável aos olhos:** paleta fosca inspirada no *Daijiro Ink*, sem `#ffffff` puro e com tipografia `VT323` no conteúdo.
 
 ## Instalação no Linux
@@ -19,14 +21,14 @@ Baixe o pacote correspondente na aba [**Releases**](../../releases):
 ### `.AppImage` (qualquer distribuição Linux)
 
 ```bash
-chmod +x Daijiro.Tasks_0.1.0_amd64.AppImage
-./Daijiro.Tasks_0.1.0_amd64.AppImage
+chmod +x Daijiro.Tasks_0.2.0_amd64.AppImage
+./Daijiro.Tasks_0.2.0_amd64.AppImage
 ```
 
 ### `.deb` (Ubuntu, Debian, Linux Mint, Pop!_OS)
 
 ```bash
-sudo apt install ./daijiro-tasks_0.1.0_amd64.deb
+sudo apt install ./daijiro-tasks_0.2.0_amd64.deb
 ```
 
 > Os nomes exatos dos arquivos podem variar conforme a versão da release.

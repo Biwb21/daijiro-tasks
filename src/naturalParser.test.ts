@@ -9,7 +9,22 @@ import {
   isHabitScheduledOn,
   jsDateToHabitDow,
 } from "./habitCatalog.ts";
-import type { Habit } from "./types.ts";
+import { computeShiftOffsets, computeTargetIndex } from "./dragMath.ts";
+import {
+  computeHabitFocusMinutes,
+  createPomodoroController,
+  detectDurationMinutesFromTitle,
+  formatClockMMSS,
+} from "./pomodoroTimer.ts";
+import {
+  canMoveBlock,
+  getBlockTime,
+  isChronologicallyValid,
+  makeHabitBlock,
+  makeTaskBlock,
+  normalizeDailyOrder,
+} from "./timelineOrder.ts";
+import type { Habit, Task } from "./types.ts";
 
 // Data de referência fixa: Domingo, 6 de dezembro de 2026 às 10:00
 const REF_DATE = new Date(2026, 11, 6, 10, 0, 0);
@@ -283,5 +298,193 @@ describe("Habits (4 tipos de medição, agendamento semanal e sequência)", () =
     // Ao completar segunda 07/12 (30/30), sequência sobe para 3 dias
     baseHabit.logs["2026-12-07"] = 30;
     assert.equal(computeHabitStreak(baseHabit, new Date(2026, 11, 7)), 3);
+  });
+});
+
+describe("timelineOrder (Trava cronológica entre tarefas e hábitos)", () => {
+  const mkTask = (id: string, title: string, dueTime: string | null): Task => ({
+    id,
+    title,
+    notes: null,
+    due_date: "2026-12-11",
+    due_time: dueTime,
+    project_id: null,
+    priority: 4,
+    recurrence: null,
+    completed: false,
+    completed_at: null,
+    subtasks: [],
+    created_at: "2026-12-11T00:00:00Z",
+  });
+
+  const mkHabit = (
+    id: string,
+    name: string,
+    reminderTime: string | null
+  ): Habit => ({
+    id,
+    name,
+    description: null,
+    icon: "check",
+    color: "#62b882",
+    frequency_mode: "daily",
+    days_of_week: [0, 1, 2, 3, 4, 5, 6],
+    measure_type: "boolean",
+    target: 1,
+    unit: null,
+    reminder_time: reminderTime,
+    logs: {},
+    created_at: "2026-12-11T00:00:00Z",
+  });
+
+  it("extrai horários de tarefas e hábitos e valida ordem não-decrescente", () => {
+    const h08 = makeHabitBlock(mkHabit("h1", "Meditar", "08:00"));
+    const tNull = makeTaskBlock(mkTask("t1", "Sem hora", null));
+    const t10 = makeTaskBlock(mkTask("t2", "Reunião", "10:00"));
+    const h10 = makeHabitBlock(mkHabit("h2", "Água", "10:00"));
+    const t14 = makeTaskBlock(mkTask("t3", "Revisar", "14:00"));
+
+    assert.equal(getBlockTime(h08), "08:00");
+    assert.equal(getBlockTime(tNull), null);
+    assert.equal(isChronologicallyValid([h08, tNull, t10, h10, t14]), true);
+    assert.equal(isChronologicallyValid([h08, t14, t10]), false);
+  });
+
+  it("aplica trava cronológica em canMoveBlock permitindo sem-hora e horários iguais", () => {
+    const t08 = makeTaskBlock(mkTask("t1", "Café", "08:00"));
+    const u1 = makeHabitBlock(mkHabit("h1", "Ler", null));
+    const h10 = makeHabitBlock(mkHabit("h2", "Treinar", "10:00"));
+    const t10 = makeTaskBlock(mkTask("t2", "Call", "10:00"));
+    const t14 = makeTaskBlock(mkTask("t3", "Estudar", "14:00"));
+
+    const items = [t08, u1, h10, t10, t14];
+
+    // Sem horário pode ir para qualquer lugar (inclusive índice 0 e fim)
+    assert.equal(canMoveBlock(items, 1, 0).allowed, true);
+    assert.equal(canMoveBlock(items, 1, 4).allowed, true);
+
+    // Horário pode atravessar bloco sem horário (h10 de 2 -> 1)
+    assert.equal(canMoveBlock(items, 2, 1).allowed, true);
+
+    // Mesmo horário pode trocar entre si (t10 de 3 -> 2)
+    assert.equal(canMoveBlock(items, 3, 2).allowed, true);
+
+    // Bloqueia mover horário posterior (14:00) para cima de anterior (10:00)
+    const upBlocked = canMoveBlock(items, 4, 2);
+    assert.equal(upBlocked.allowed, false);
+    assert.equal(upBlocked.blockedBy?.key, "habit:h2");
+
+    // Bloqueia mover horário anterior (08:00) para baixo de posterior (10:00)
+    const downBlocked = canMoveBlock(items, 0, 3);
+    assert.equal(downBlocked.allowed, false);
+    assert.equal(downBlocked.blockedBy?.key, "task:t2");
+  });
+
+  it("normaliza ordem salva, posiciona novos itens com horário e corrige edições inválidas", () => {
+    const h08 = makeHabitBlock(mkHabit("h1", "Meditar", "08:00"));
+    const u1 = makeTaskBlock(mkTask("t1", "Comprar pão", null));
+    const t10 = makeTaskBlock(mkTask("t2", "Reunião", "10:00"));
+    const t14 = makeTaskBlock(mkTask("t3", "Estudar", "14:00"));
+
+    // Ordem salva com t10 novo chegando: encaixa após o bloco de 08:00 mantendo ordem cronológica válida
+    const normalized = normalizeDailyOrder(
+      [t14, t10, u1, h08],
+      ["habit:h1", "task:t1", "task:t3"]
+    );
+    assert.equal(isChronologicallyValid(normalized), true);
+    assert.deepEqual(
+      normalized.map((b) => b.key),
+      ["habit:h1", "task:t2", "task:t1", "task:t3"]
+    );
+
+    // Se usuário editou t3 de 14:00 para 07:00 depois de salvar, normalizeDailyOrder repara
+    const editedEarly = makeTaskBlock(mkTask("t3", "Estudar", "07:00"));
+    const repaired = normalizeDailyOrder(
+      [h08, u1, editedEarly],
+      ["habit:h1", "task:t1", "task:t3"]
+    );
+    assert.equal(isChronologicallyValid(repaired), true);
+    assert.deepEqual(
+      repaired.map((b) => b.key),
+      ["task:t3", "task:t1", "habit:h1"]
+    );
+  });
+});
+
+describe("dragMath (Cálculo de índice alvo e deslocamento dos vizinhos)", () => {
+  it("calcula offsets de deslocamento para cima, para baixo e neutro", () => {
+    assert.deepEqual(computeShiftOffsets(0, 2, [40, 60, 50], 7), [124, -47, -47]);
+    assert.deepEqual(computeShiftOffsets(2, 0, [40, 60, 50], 7), [57, 57, -114]);
+    assert.deepEqual(computeShiftOffsets(1, 1, [40, 60, 50], 7), [0, 0, 0]);
+  });
+
+  it("calcula índice alvo a partir do ponto médio dos blocos", () => {
+    const mids = [20, 70, 125];
+    assert.equal(computeTargetIndex(10, mids, 0), 0);
+    assert.equal(computeTargetIndex(200, mids, 0), 2);
+    assert.equal(computeTargetIndex(80, mids, 2), 2);
+    assert.equal(computeTargetIndex(50, mids, 1), 1);
+  });
+});
+
+describe("pomodoroTimer (Timestamps reais, detecção de duração e cálculo de hábito)", () => {
+  it("detecta duração em títulos de tarefas sem confundir horário de relógio", () => {
+    assert.equal(detectDurationMinutesFromTitle("Revisar capítulo 15min"), 15);
+    assert.equal(detectDurationMinutesFromTitle("Estudar 1h30"), 90);
+    assert.equal(detectDurationMinutesFromTitle("Ler 2 horas"), 120);
+    assert.equal(detectDurationMinutesFromTitle("Comprar pão"), null);
+    assert.equal(detectDurationMinutesFromTitle("Reunião às 14h30"), null);
+  });
+
+  it("calcula sugestão inteligente para hábito de duração", () => {
+    assert.equal(computeHabitFocusMinutes(10, 0), 10);
+    assert.equal(computeHabitFocusMinutes(60, 0), 25);
+    assert.equal(computeHabitFocusMinutes(60, 45), 15);
+  });
+
+  it("rastreia elapsedSeconds reais descontando pausas e dispara conclusão", () => {
+    let fakeNow = 1_000_000;
+    const completedCalls: number[] = [];
+    const ctrl = createPomodoroController({
+      nowFn: () => fakeNow,
+      onFocusComplete: (_snap, savedMinutes) => {
+        completedCalls.push(savedMinutes);
+      },
+    });
+
+    ctrl.openConfigure(
+      {
+        kind: "habit",
+        id: "h-read",
+        title: "Leitura",
+        color: "#62b882",
+        dateISO: "2026-12-11",
+        targetMinutes: 10,
+        loggedBefore: 0,
+      },
+      10
+    );
+    ctrl.startFocus();
+
+    // Avança 60s -> pausa -> avança 120s pausado (não pode contar!)
+    fakeNow += 60_000;
+    ctrl.pause();
+    fakeNow += 120_000;
+    assert.equal(ctrl.getSnapshot().elapsedFocusSeconds, 60);
+    assert.equal(formatClockMMSS(ctrl.getSnapshot().remainingSeconds), "09:00");
+
+    // Retoma e encerra antecipadamente salvando 1 min
+    ctrl.resume();
+    ctrl.finishEarlyAndSave();
+    assert.deepEqual(completedCalls, [1]);
+    assert.equal(ctrl.getSnapshot().phase, "completed");
+
+    // Novo bloco de 1 min e conclusão natural
+    ctrl.startNextBlock(1);
+    fakeNow += 60_000;
+    ctrl.tick();
+    assert.deepEqual(completedCalls, [1, 1]);
+    assert.equal(ctrl.getSnapshot().phase, "completed");
+    assert.equal(ctrl.getSnapshot().lastSavedMinutes, 1);
   });
 });
