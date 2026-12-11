@@ -1,4 +1,4 @@
-import type { Habit, Task } from "./types.ts";
+import type { Habit, Task, TaskStatus } from "./types.ts";
 
 export type TimelineBlock =
   | { kind: "task"; key: string; task: Task }
@@ -254,6 +254,11 @@ export function normalizeDailyOrder(
   }
 
   return result;
+}
+
+export function getTaskStatus(task: Pick<Task, "completed" | "status">): TaskStatus {
+  if (task.completed) return "done";
+  return task.status === "doing" ? "doing" : "todo";
 }
 
 export function sortTasksForList(tasks: Task[]): Task[] {

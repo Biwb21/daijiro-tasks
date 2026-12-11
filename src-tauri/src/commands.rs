@@ -7,8 +7,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::llm::{self, LongTextRequest};
 use crate::models::{
-    AppConfig, CreateHabitInput, CreateProjectInput, CreateTaskInput, Habit, ParsedLongText,
-    Project, Store, Subtask, Task, ToggleTaskResult, UpdateProjectInput,
+    normalize_task_status, AppConfig, CreateHabitInput, CreateProjectInput, CreateTaskInput,
+    Habit, ParsedLongText, Project, Store, Subtask, Task, ToggleTaskResult, UpdateProjectInput,
 };
 use crate::prompt::{
     build_long_text_prompt, normalize_date, normalize_recurrence, normalize_time,
@@ -79,6 +79,10 @@ fn build_task_from_input(input: CreateTaskInput) -> Result<Task, AppError> {
         priority,
         recurrence: normalize_recurrence(input.recurrence),
         completed: false,
+        status: match input.status.as_deref().map(str::trim) {
+            Some("doing") => "doing".to_string(),
+            _ => "todo".to_string(),
+        },
         completed_at: None,
         subtasks,
         sort_order: 0,
@@ -135,6 +139,7 @@ pub fn update_task(app: AppHandle, mut task: Task) -> Result<Task, AppError> {
         _ => 4,
     };
     task.recurrence = normalize_recurrence(task.recurrence);
+    task.status = normalize_task_status(&task.status, task.completed);
     task.notes = task
         .notes
         .map(|n| n.trim().to_string())
@@ -201,6 +206,37 @@ fn compute_next_occurrence(base: NaiveDate, rule: &str) -> NaiveDate {
     }
 }
 
+fn apply_task_completion(task: &mut Task) -> Option<String> {
+    if let Some(rule) = task.recurrence.clone() {
+        let today = Local::now().date_naive();
+        let current_due = task
+            .due_date
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+        // Usa a maior data entre a data da tarefa e hoje para evitar ficar presa no passado
+        let base = match current_due {
+            Some(d) if d >= today => d,
+            _ => today,
+        };
+        let next_date = compute_next_occurrence(base, &rule);
+        let next_iso = next_date.format("%Y-%m-%d").to_string();
+
+        task.due_date = Some(next_iso.clone());
+        task.completed = false;
+        task.status = "todo".to_string();
+        task.completed_at = None;
+        for sub in &mut task.subtasks {
+            sub.completed = false;
+        }
+        Some(next_iso)
+    } else {
+        task.completed = true;
+        task.status = "done".to_string();
+        task.completed_at = Some(Utc::now().to_rfc3339());
+        None
+    }
+}
+
 #[tauri::command]
 pub fn toggle_task(app: AppHandle, id: String) -> Result<ToggleTaskResult, AppError> {
     let mut store = storage::load_store(&app)?;
@@ -210,38 +246,14 @@ pub fn toggle_task(app: AppHandle, id: String) -> Result<ToggleTaskResult, AppEr
         .find(|t| t.id == id)
         .ok_or_else(|| AppError::Validation("Tarefa não encontrada.".to_string()))?;
 
-    let mut rescheduled_to: Option<String> = None;
-
-    if !task.completed {
-        if let Some(rule) = task.recurrence.clone() {
-            let today = Local::now().date_naive();
-            let current_due = task
-                .due_date
-                .as_deref()
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-            // Usa a maior data entre a data da tarefa e hoje para evitar ficar presa no passado
-            let base = match current_due {
-                Some(d) if d >= today => d,
-                _ => today,
-            };
-            let next_date = compute_next_occurrence(base, &rule);
-            let next_iso = next_date.format("%Y-%m-%d").to_string();
-
-            task.due_date = Some(next_iso.clone());
-            task.completed = false;
-            task.completed_at = None;
-            for sub in &mut task.subtasks {
-                sub.completed = false;
-            }
-            rescheduled_to = Some(next_iso);
-        } else {
-            task.completed = true;
-            task.completed_at = Some(Utc::now().to_rfc3339());
-        }
+    let rescheduled_to = if !task.completed {
+        apply_task_completion(task)
     } else {
         task.completed = false;
+        task.status = "todo".to_string();
         task.completed_at = None;
-    }
+        None
+    };
 
     let updated = task.clone();
     storage::save_store(&app, &store)?;
@@ -249,6 +261,115 @@ pub fn toggle_task(app: AppHandle, id: String) -> Result<ToggleTaskResult, AppEr
         task: updated,
         rescheduled_to,
     })
+}
+
+#[tauri::command]
+pub fn move_task_status(
+    app: AppHandle,
+    task_id: String,
+    new_status: String,
+    ordered_ids: Vec<String>,
+) -> Result<ToggleTaskResult, AppError> {
+    let clean_status = match new_status.trim() {
+        "todo" => "todo",
+        "doing" => "doing",
+        "done" => "done",
+        _ => {
+            return Err(AppError::Validation(
+                "Status inválido. Use 'todo', 'doing' ou 'done'.".to_string(),
+            ))
+        }
+    };
+
+    let mut store = storage::load_store(&app)?;
+    let idx = store
+        .tasks
+        .iter()
+        .position(|t| t.id == task_id)
+        .ok_or_else(|| AppError::Validation("Tarefa não encontrada.".to_string()))?;
+
+    let rescheduled_to = match clean_status {
+        "done" => {
+            if !store.tasks[idx].completed {
+                apply_task_completion(&mut store.tasks[idx])
+            } else {
+                store.tasks[idx].status = "done".to_string();
+                None
+            }
+        }
+        "doing" => {
+            store.tasks[idx].completed = false;
+            store.tasks[idx].completed_at = None;
+            store.tasks[idx].status = "doing".to_string();
+            None
+        }
+        _ => {
+            store.tasks[idx].completed = false;
+            store.tasks[idx].completed_at = None;
+            store.tasks[idx].status = "todo".to_string();
+            None
+        }
+    };
+
+    let updated = store.tasks[idx].clone();
+
+    if !ordered_ids.is_empty() {
+        let order_map: HashMap<String, i32> = ordered_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, (i + 1) as i32))
+            .collect();
+        for task in &mut store.tasks {
+            if let Some(&ord) = order_map.get(&task.id) {
+                task.sort_order = ord;
+            }
+        }
+    }
+
+    storage::save_store(&app, &store)?;
+    Ok(ToggleTaskResult {
+        task: updated,
+        rescheduled_to,
+    })
+}
+
+#[tauri::command]
+pub fn reschedule_task(
+    app: AppHandle,
+    task_id: String,
+    new_date: Option<String>,
+) -> Result<Task, AppError> {
+    let mut store = storage::load_store(&app)?;
+    let normalized = normalize_date(new_date);
+    let prev_date: Option<String>;
+    let updated: Task;
+
+    {
+        let task = store
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .ok_or_else(|| AppError::Validation("Tarefa não encontrada.".to_string()))?;
+
+        prev_date = task.due_date.clone();
+        task.due_date = normalized.clone();
+        updated = task.clone();
+    }
+
+    if prev_date != normalized {
+        if let Some(old_date) = prev_date {
+            let key = format!("task:{task_id}");
+            if let Some(keys) = store.daily_order.get_mut(&old_date) {
+                keys.retain(|k| k != &key);
+                if keys.is_empty() {
+                    store.daily_order.remove(&old_date);
+                }
+            }
+        }
+    }
+
+    storage::save_store(&app, &store)?;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -781,11 +902,14 @@ mod tests {
 
     #[test]
     fn legacy_store_json_without_habits_or_order_loads_cleanly() {
-        let legacy_json = r#"{"projects":[],"tasks":[{"id":"t1","title":"Antiga","created_at":"2026-01-01T00:00:00Z"}]}"#;
-        let parsed: Store = serde_json::from_str(legacy_json).expect("legacy store must parse");
+        let legacy_json = r#"{"projects":[],"tasks":[{"id":"t1","title":"Antiga","created_at":"2026-01-01T00:00:00Z"},{"id":"t2","title":"Feita","completed":true,"created_at":"2026-01-01T00:00:00Z"}]}"#;
+        let mut parsed: Store = serde_json::from_str(legacy_json).expect("legacy store must parse");
+        parsed.normalize_statuses();
         assert!(parsed.habits.is_empty());
         assert!(parsed.daily_order.is_empty());
         assert_eq!(parsed.tasks[0].sort_order, 0);
         assert_eq!(parsed.tasks[0].focused_minutes, 0);
+        assert_eq!(parsed.tasks[0].status, "todo");
+        assert_eq!(parsed.tasks[1].status, "done");
     }
 }

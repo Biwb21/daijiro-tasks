@@ -114,6 +114,25 @@ export async function addTaskFocusMinutes(
   return invoke<Task>("add_task_focus_minutes", { taskId, minutes });
 }
 
+export async function moveTaskStatus(
+  taskId: string,
+  newStatus: "todo" | "doing" | "done",
+  orderedIds: string[]
+): Promise<import("./types").ToggleTaskResult> {
+  return invoke<import("./types").ToggleTaskResult>("move_task_status", {
+    taskId,
+    newStatus,
+    orderedIds,
+  });
+}
+
+export async function rescheduleTask(
+  taskId: string,
+  newDate: string | null
+): Promise<Task> {
+  return invoke<Task>("reschedule_task", { taskId, newDate });
+}
+
 export async function parseLongText(
   texto: string,
   modo: ImportMode,

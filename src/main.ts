@@ -14,10 +14,12 @@ import {
   getStore,
   loadConfig,
   logHabit,
+  moveTaskStatus,
   parseLongText,
   reorderDailyItems,
   reorderHabits,
   reorderTasks,
+  rescheduleTask,
   saveConfig,
   testConnection,
   toggleTask,
@@ -38,10 +40,23 @@ import {
   hexToRgba,
   isHabitCompletedOn,
   isHabitScheduledOn,
+  jsDateToHabitDow,
   PRIMARY_HABIT_ICONS,
   renderHabitIconSvg,
 } from "./habitCatalog";
 import { initDragController } from "./dragController";
+import { initKanbanDrag } from "./kanbanDrag";
+import { initCalendarDrag } from "./calendarDrag";
+import {
+  buildMonthGrid,
+  clampSelectedDateToMonth,
+  formatCalendarDayHeading,
+  formatCalendarMonthTitle,
+  formatShortDayMonth,
+  getDateRelationBadge,
+  shiftMonth,
+  type CalendarFilter,
+} from "./calendarUtils";
 import {
   addDays,
   diffDaysISO,
@@ -58,6 +73,7 @@ import {
   RECURRENCE_LABELS,
 } from "./naturalParser";
 import {
+  getTaskStatus,
   makeHabitBlock,
   makeTaskBlock,
   normalizeDailyOrder,
@@ -71,8 +87,11 @@ import {
   detectDurationMinutesFromTitle,
   formatClockMMSS,
   playChime8Bit,
+  playPurr8Bit,
+  resolveDaijiroStatus,
   type PomodoroSnapshot,
 } from "./pomodoroTimer";
+import { renderDaijiroSpriteSvg, type DaijiroPose } from "./daijiroSprite";
 import type {
   AppConfig,
   CreateHabitInput,
@@ -87,12 +106,14 @@ import type {
   RecurrenceRule,
   Store,
   Task,
+  TaskStatus,
 } from "./types";
 
 type ActiveView =
   | { kind: "inbox" }
   | { kind: "today" }
   | { kind: "upcoming" }
+  | { kind: "calendar" }
   | { kind: "habits" }
   | { kind: "completed" }
   | { kind: "project"; projectId: string };
@@ -135,6 +156,15 @@ interface CustomSelectOption {
 interface AppState {
   sidebarCollapsed: boolean;
   view: ActiveView;
+  layoutMode: "list" | "board";
+  boardHabitsCollapsed: boolean;
+  boardAddingCol: TaskStatus | null;
+  boardAddingText: string;
+  calendarYear: number;
+  calendarMonth: number;
+  calendarSelectedDate: string;
+  calendarFilter: CalendarFilter;
+  calendarQuickInput: string;
   store: Store;
 
   // Typography preferences
@@ -214,6 +244,12 @@ function loadSavedFontFamily(): "sans" | "mono" {
     : "sans";
 }
 
+function loadSavedLayoutMode(): "list" | "board" {
+  return window.localStorage.getItem("daijiro_layout_mode") === "board"
+    ? "board"
+    : "list";
+}
+
 function createDefaultHabitDraft(): HabitDraftState {
   return {
     editingId: null,
@@ -236,6 +272,15 @@ function createDefaultHabitDraft(): HabitDraftState {
 const state: AppState = {
   sidebarCollapsed: false,
   view: { kind: "today" },
+  layoutMode: loadSavedLayoutMode(),
+  boardHabitsCollapsed: false,
+  boardAddingCol: null,
+  boardAddingText: "",
+  calendarYear: new Date().getFullYear(),
+  calendarMonth: new Date().getMonth(),
+  calendarSelectedDate: getTodayISO(),
+  calendarFilter: "all",
+  calendarQuickInput: "",
   store: { projects: [], tasks: [], habits: [], daily_order: {} },
 
   fontSize: loadSavedFontSize(),
@@ -374,7 +419,140 @@ function renderToast(): void {
 let pomodoroIntervalId: number | null = null;
 let editingCustomFocus = false;
 let editingCustomBreak = false;
+let pomoConfigAllowPicker = false;
+let pomoTargetPickerOpen = false;
 let lastAppliedWindowTitle = "Daijiro Tasks";
+
+let daijiroTempMood: { pose: DaijiroPose; text: string } | null = null;
+let daijiroMoodTimer: number | null = null;
+let daijiroHop = false;
+let daijiroHopTimer: number | null = null;
+let lastRenderedDaijiroPose: DaijiroPose | null = null;
+
+function isTodayAllDone(): boolean {
+  const now = new Date();
+  const todayIso = getTodayISO(now);
+  const hasTasksToday = state.store.tasks.some((t) => t.due_date === todayIso);
+  const hasHabitsToday = (state.store.habits ?? []).some((h) =>
+    isHabitScheduledOn(h, now)
+  );
+  if (!hasTasksToday && !hasHabitsToday) return false;
+  const counts = getCounts();
+  return counts.today === 0 && counts.habitsPendingToday === 0;
+}
+
+function getOrCreateTopPomodoroLine(): HTMLDivElement {
+  let el = document.getElementById("top-pomodoro-line") as HTMLDivElement | null;
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "top-pomodoro-line";
+    el.className = "top-pomo-line";
+    el.setAttribute("aria-hidden", "true");
+    el.innerHTML = `<div class="top-pomo-fill"></div>`;
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function updateTopPomodoroLine(snap: PomodoroSnapshot): void {
+  const line = getOrCreateTopPomodoroLine();
+  const fill = line.querySelector<HTMLElement>(".top-pomo-fill");
+  const visible = snap.phase !== "idle" && snap.phase !== "configuring";
+  const isPaused = snap.phase === "paused" || snap.phase === "break_paused";
+  const isCompleted = snap.phase === "completed";
+  const isBreak = snap.phase === "break_running" || snap.phase === "break_paused";
+
+  line.classList.toggle("visible", visible);
+  line.classList.toggle("paused", visible && isPaused);
+  line.classList.toggle("completed", visible && isCompleted);
+  line.classList.toggle("break", visible && isBreak);
+
+  if (!visible) {
+    if (fill) fill.style.transform = "translate3d(-100%, 0, 0)";
+    return;
+  }
+
+  const color = isBreak
+    ? "#7ec2aa"
+    : isCompleted
+      ? "#e2dfd5"
+      : (snap.target?.color || "#e2dfd5");
+  line.style.color = color;
+
+  const ratio = getPomodoroProgressRatio(snap);
+  if (fill) {
+    fill.style.transform = `translate3d(${(ratio - 1) * 100}%, 0, 0)`;
+  }
+}
+
+function triggerDaijiroMood(
+  pose: DaijiroPose,
+  text: string,
+  durationMs: number,
+  hop = true
+): void {
+  daijiroTempMood = { pose, text };
+  if (daijiroMoodTimer !== null) window.clearTimeout(daijiroMoodTimer);
+  daijiroMoodTimer = window.setTimeout(() => {
+    daijiroMoodTimer = null;
+    daijiroTempMood = null;
+    updateDaijiroFooterDOM(pomodoro.getSnapshot());
+  }, durationMs);
+
+  if (hop) {
+    daijiroHop = true;
+    if (daijiroHopTimer !== null) window.clearTimeout(daijiroHopTimer);
+    daijiroHopTimer = window.setTimeout(() => {
+      daijiroHopTimer = null;
+      daijiroHop = false;
+      document
+        .getElementById("btn-daijiro-avatar")
+        ?.classList.remove("hop");
+    }, 320);
+  }
+
+  updateDaijiroFooterDOM(pomodoro.getSnapshot());
+}
+
+function updateDaijiroFooterDOM(snap: PomodoroSnapshot): void {
+  const status = resolveDaijiroStatus({
+    snap,
+    todayAllDone: isTodayAllDone(),
+    tempMood: daijiroTempMood,
+  });
+
+  const avatarBtn = document.getElementById("btn-daijiro-avatar");
+  if (avatarBtn) {
+    if (status.pose !== lastRenderedDaijiroPose) {
+      lastRenderedDaijiroPose = status.pose;
+      avatarBtn.innerHTML = renderDaijiroSpriteSvg(status.pose);
+    }
+    avatarBtn.classList.toggle("hop", daijiroHop);
+    avatarBtn.title =
+      snap.phase === "idle"
+        ? "Fazer carinho no Daijiro"
+        : snap.expanded
+          ? "Minimizar Modo Foco"
+          : "Abrir Modo Foco";
+  }
+
+  const dotEl = document.querySelector<HTMLElement>("[data-daijiro-status-dot]");
+  if (dotEl) {
+    dotEl.className = `daijiro-status-dot ${status.dotKind}`;
+  }
+
+  const textEl = document.querySelector<HTMLElement>("[data-daijiro-status-text]");
+  if (textEl && textEl.textContent !== status.text) {
+    textEl.textContent = status.text;
+  }
+
+  const freeFocusBtn = document.getElementById(
+    "btn-footer-free-focus"
+  ) as HTMLButtonElement | null;
+  if (freeFocusBtn) {
+    freeFocusBtn.hidden = snap.phase !== "idle";
+  }
+}
 
 function requestNotificationPermissionIfNeeded(): void {
   if ("Notification" in window && Notification.permission === "default") {
@@ -494,6 +672,8 @@ function updatePomodoroTickDOM(snap: PomodoroSnapshot): void {
     });
 
   syncWindowTitle(snap);
+  updateTopPomodoroLine(snap);
+  updateDaijiroFooterDOM(snap);
 }
 
 async function persistPomodoroFocusMinutes(
@@ -502,6 +682,11 @@ async function persistPomodoroFocusMinutes(
 ): Promise<void> {
   const target = snap.target;
   if (!target || savedMinutes <= 0) return;
+
+  if (target.kind === "free") {
+    showToast(`+${savedMinutes} min de foco livre concluídos!`, "success");
+    return;
+  }
 
   if (target.kind === "habit") {
     const habit = state.store.habits.find((h) => h.id === target.id);
@@ -538,10 +723,13 @@ const pomodoro = createPomodoroController({
     window.localStorage.setItem("daijiro_pomo_muted", snap.muted ? "1" : "0");
     syncPomodoroTicker(snap);
     syncWindowTitle(snap);
+    updateTopPomodoroLine(snap);
     renderPomodoroUI();
+    updateDaijiroFooterDOM(snap);
   },
   onFocusComplete(snap, savedMinutes) {
     if (!snap.muted) playChime8Bit("focus");
+    triggerDaijiroMood("happy", "Ciclo concluído! Daijiro aprova.", 3500, true);
     const targetName = snap.target?.title ?? "Sessão";
     sendSystemNotification(
       "Daijiro Tasks · Foco concluído",
@@ -567,6 +755,8 @@ function openHabitFocus(habitId: string, dateISO: string): void {
   const suggested = computeHabitFocusMinutes(goal, logged);
   editingCustomFocus = false;
   editingCustomBreak = false;
+  pomoConfigAllowPicker = false;
+  pomoTargetPickerOpen = false;
   pomodoro.openConfigure(
     {
       kind: "habit",
@@ -588,6 +778,8 @@ function openTaskFocus(taskId: string): void {
   const suggested = detected ?? 25;
   editingCustomFocus = false;
   editingCustomBreak = false;
+  pomoConfigAllowPicker = false;
+  pomoTargetPickerOpen = false;
   pomodoro.openConfigure(
     {
       kind: "task",
@@ -600,9 +792,26 @@ function openTaskFocus(taskId: string): void {
   );
 }
 
+function openFreeFocusModal(): void {
+  editingCustomFocus = false;
+  editingCustomBreak = false;
+  pomoConfigAllowPicker = true;
+  pomoTargetPickerOpen = false;
+  pomodoro.openConfigure(
+    {
+      kind: "free",
+      id: "free",
+      title: "Foco livre",
+      color: "#e2dfd5",
+    },
+    25
+  );
+}
+
 function renderPomodoroTargetMeta(snap: PomodoroSnapshot): string {
   const t = snap.target;
   if (!t) return "";
+  if (t.kind === "free") return "Foco livre";
   if (t.kind === "habit") {
     const liveHabit = state.store.habits.find((h) => h.id === t.id);
     const logged = liveHabit ? getHabitValue(liveHabit, t.dateISO) : t.loggedBefore;
@@ -656,6 +865,22 @@ function renderPomodoroCompletedSummary(snap: PomodoroSnapshot): {
     return { headline, actionsHtml };
   }
 
+  if (t.kind === "free") {
+    const headline = `+${snap.lastSavedMinutes} min de foco livre concluídos!`;
+    const actionsHtml = `
+      <button type="button" class="btn-secondary" data-pomo-start-break>
+        Iniciar pausa (${snap.breakDurationMin}m)
+      </button>
+      <button type="button" class="btn-primary" data-pomo-next-block="${snap.focusDurationMin}">
+        Novo bloco (${snap.focusDurationMin}m)
+      </button>
+      <button type="button" class="btn-secondary" data-pomo-close>
+        Fechar
+      </button>
+    `;
+    return { headline, actionsHtml };
+  }
+
   const headline = `+${snap.lastSavedMinutes} min focados salvos em ${t.title}`;
   const actionsHtml = `
     <button type="button" class="btn-primary" data-pomo-complete-task="${escapeHtml(t.id)}">
@@ -691,7 +916,6 @@ function renderPomodoroBar(): void {
   }
 
   const accentColor = getPomodoroAccentColor(snap);
-  const ratio = getPomodoroProgressRatio(snap);
   const elapsedMins = Math.floor(snap.elapsedFocusSeconds / 60);
   const isBreak = snap.phase === "break_running" || snap.phase === "break_paused";
   const isPaused = snap.phase === "paused" || snap.phase === "break_paused";
@@ -734,14 +958,8 @@ function renderPomodoroBar(): void {
         <span class="pomo-bar-meta">${escapeHtml(renderPomodoroTargetMeta(snap))}</span>
       </div>
 
-      <div class="pomo-bar-center">
-        <div class="pomo-segments compact" data-pomo-segments>
-          ${renderPomodoroSegments(18, ratio, accentColor)}
-        </div>
-        <span class="pomo-clock compact" data-pomo-clock>${formatClockMMSS(snap.remainingSeconds)}</span>
-      </div>
-
       <div class="pomo-bar-actions">
+        <span class="pomo-clock compact" data-pomo-clock>${formatClockMMSS(snap.remainingSeconds)}</span>
         <button type="button" class="btn-secondary pomo-mini-btn" data-pomo-toggle-pause>
           ${isPaused ? "Retomar" : "Pausar"}
         </button>
@@ -825,82 +1043,181 @@ function renderPomodoroOverlay(): void {
   // 2. Popover / card de configuração rápida
   if (snap.phase === "configuring" && snap.target) {
     const t = snap.target;
-    let subtitle = "Defina o tempo do bloco de foco.";
+    const eyebrow =
+      t.kind === "habit"
+        ? "HÁBITO · FOCO"
+        : t.kind === "free"
+          ? "FOCO LIVRE"
+          : "TAREFA · FOCO";
+
+    let habitSubHtml = "";
     if (t.kind === "habit") {
       const remaining = Math.max(
         0,
         Math.ceil((t.targetMinutes - t.loggedBefore) * 100) / 100
       );
-      subtitle =
+      const subText =
         remaining > 0
-          ? `Faltam ${formatHabitNumber(remaining)} min para a meta (${formatHabitNumber(t.loggedBefore)} / ${formatHabitNumber(t.targetMinutes)} min)`
+          ? `Faltam ${formatHabitNumber(remaining)} min para a meta de hoje`
           : `Meta de hoje já atingida (${formatHabitNumber(t.loggedBefore)} / ${formatHabitNumber(t.targetMinutes)} min)`;
+      habitSubHtml = `<p class="pomo-config-sub">${escapeHtml(subText)}</p>`;
+    }
+
+    let pickerHtml = "";
+    if (pomoConfigAllowPicker) {
+      const now = new Date();
+      const todayIso = getTodayISO(now);
+      const todayDurationHabits = sortHabitsByOrder(state.store.habits ?? []).filter(
+        (h) => h.measure_type === "duration" && isHabitScheduledOn(h, now)
+      );
+      const todayTasks = sortTasksChronologically(
+        getPendingTasks().filter((tk) => tk.due_date === todayIso)
+      );
+
+      if (todayDurationHabits.length > 0 || todayTasks.length > 0) {
+        const currentKey = t.kind === "free" ? "free" : `${t.kind}:${t.id}`;
+        const triggerDotStyle =
+          t.kind === "habit"
+            ? `background-color:${escapeHtml(t.color)}`
+            : `background-color:#5d616b`;
+
+        const listHtml = pomoTargetPickerOpen
+          ? `
+            <div class="pomo-target-popover" role="listbox" aria-label="Escolher item para focar">
+              <button
+                type="button"
+                role="option"
+                aria-selected="${currentKey === "free" ? "true" : "false"}"
+                class="pomo-target-item${currentKey === "free" ? " active" : ""}"
+                data-pomo-pick-target="free"
+              >
+                <span class="project-dot" style="background-color:#5d616b"></span>
+                <span class="pomo-target-item-label">Foco livre</span>
+              </button>
+              ${todayDurationHabits
+                .map((h) => {
+                  const k = `habit:${h.id}`;
+                  const active = currentKey === k;
+                  return `
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected="${active ? "true" : "false"}"
+                      class="pomo-target-item${active ? " active" : ""}"
+                      data-pomo-pick-target="${escapeHtml(k)}"
+                    >
+                      <span class="project-dot" style="background-color:${escapeHtml(h.color)}"></span>
+                      <span class="pomo-target-item-label">${escapeHtml(h.name)}</span>
+                    </button>
+                  `;
+                })
+                .join("")}
+              ${todayTasks
+                .map((tk) => {
+                  const k = `task:${tk.id}`;
+                  const active = currentKey === k;
+                  return `
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected="${active ? "true" : "false"}"
+                      class="pomo-target-item${active ? " active" : ""}"
+                      data-pomo-pick-target="${escapeHtml(k)}"
+                    >
+                      <span class="project-dot" style="background-color:#8f939e"></span>
+                      <span class="pomo-target-item-label">${escapeHtml(tk.title)}</span>
+                    </button>
+                  `;
+                })
+                .join("")}
+            </div>
+          `
+          : "";
+
+        pickerHtml = `
+          <div class="pomo-target-dropdown${pomoTargetPickerOpen ? " open" : ""}">
+            <button
+              type="button"
+              class="pomo-target-trigger"
+              id="btn-pomo-toggle-target-picker"
+              aria-haspopup="listbox"
+              aria-expanded="${pomoTargetPickerOpen ? "true" : "false"}"
+            >
+              <span class="pomo-target-trigger-left">
+                <span class="project-dot" style="${triggerDotStyle}"></span>
+                <span class="pomo-target-trigger-name">${escapeHtml(t.title)}</span>
+              </span>
+              <span class="pomo-target-switch-hint">Trocar ▾</span>
+            </button>
+            ${listHtml}
+          </div>
+        `;
+      }
     }
 
     const focusPresets = [10, 15, 20, 25];
     const breakPresets = [5, 10, 15];
+    const displayedBreakOptions = breakPresets.includes(snap.breakDurationMin)
+      ? breakPresets
+      : [...breakPresets, snap.breakDurationMin].sort((a, b) => a - b);
 
     root.innerHTML = `
-      <div class="modal-backdrop" id="pomo-config-backdrop">
+      <div class="modal-backdrop pomo-config-backdrop" id="pomo-config-backdrop">
         <div class="pomodoro-config-card" role="dialog" aria-modal="true" aria-labelledby="pomo-config-title">
-          <div class="pomo-config-head">
-            <span class="pomo-phase-badge" style="border-color:${hexToRgba(t.color, 0.35)};color:${escapeHtml(t.color)}">
-              ${t.kind === "habit" ? "HÁBITO · FOCO" : "TAREFA · FOCO"}
-            </span>
-            <button type="button" class="icon-btn" data-pomo-close aria-label="Fechar">×</button>
+          <div class="pomo-config-header-group">
+            <div class="pomo-config-head">
+              <span class="pomo-config-eyebrow">${eyebrow}</span>
+              <button type="button" class="icon-btn" data-pomo-close aria-label="Fechar">×</button>
+            </div>
+            <h3 class="pomo-config-title" id="pomo-config-title">${escapeHtml(t.title)}</h3>
+            ${habitSubHtml}
           </div>
 
-          <h3 class="pomo-config-title" id="pomo-config-title">${escapeHtml(t.title)}</h3>
-          <p class="pomo-config-sub">${escapeHtml(subtitle)}</p>
+          ${pickerHtml}
 
-          <div class="pomo-config-time-stage">
-            ${
-              editingCustomFocus
-                ? `<input
-                    type="number"
-                    min="1"
-                    max="180"
-                    id="input-pomo-custom-focus"
-                    class="pomo-custom-num-input"
-                    value="${snap.focusDurationMin}"
-                  />`
-                : `<button
-                    type="button"
-                    class="pomo-config-big-num"
-                    id="btn-pomo-edit-focus"
-                    title="Clique para personalizar (1 a 180 min)"
-                  >${snap.focusDurationMin}<span>min</span></button>`
-            }
-          </div>
+          <div class="pomo-focus-block">
+            <div class="pomo-config-time-stage">
+              ${
+                editingCustomFocus
+                  ? `<input
+                      type="number"
+                      min="1"
+                      max="180"
+                      id="input-pomo-custom-focus"
+                      class="pomo-custom-num-input"
+                      value="${snap.focusDurationMin}"
+                    />`
+                  : `<button
+                      type="button"
+                      class="pomo-config-big-num"
+                      id="btn-pomo-edit-focus"
+                      title="Clique para editar (1 a 180 min)"
+                    >
+                      <span class="pomo-big-val">${snap.focusDurationMin}</span>
+                      <span class="pomo-big-unit">min</span>
+                    </button>
+                    <span class="pomo-edit-hint">Clique para editar</span>`
+              }
+            </div>
 
-          <div class="pomo-preset-row">
-            ${focusPresets
-              .map(
-                (m) => `
-              <button
-                type="button"
-                class="pomo-preset-pill${snap.focusDurationMin === m ? " active" : ""}"
-                data-pomo-preset-focus="${m}"
-              >${m}m</button>
-            `
-              )
-              .join("")}
-          </div>
-
-          <div class="pomo-break-row">
-            <span class="pomo-break-label">Pausa:</span>
-            <div class="pomo-break-pills">
-              ${breakPresets
+            <div class="pomo-preset-track" role="group" aria-label="Durações sugeridas">
+              ${focusPresets
                 .map(
                   (m) => `
                 <button
                   type="button"
-                  class="pomo-break-pill${!editingCustomBreak && snap.breakDurationMin === m ? " active" : ""}"
-                  data-pomo-preset-break="${m}"
+                  class="pomo-preset-pill${snap.focusDurationMin === m ? " active" : ""}"
+                  data-pomo-preset-focus="${m}"
                 >${m}m</button>
               `
                 )
                 .join("")}
+            </div>
+          </div>
+
+          <div class="pomo-break-row">
+            <span class="pomo-break-label">Pausa</span>
+            <div class="pomo-break-right">
               ${
                 editingCustomBreak
                   ? `<input
@@ -911,19 +1228,40 @@ function renderPomodoroOverlay(): void {
                       class="pomo-custom-break-input"
                       value="${snap.breakDurationMin}"
                     />`
-                  : `<button
+                  : `<div class="pomo-break-track">
+                      ${displayedBreakOptions
+                        .map((m) => {
+                          const isActive = snap.breakDurationMin === m;
+                          return `
+                            <button
+                              type="button"
+                              class="pomo-break-pill${isActive ? " active" : ""}"
+                              data-pomo-preset-break="${m}"
+                              title="${isActive ? "Clique para personalizar duração da pausa" : `Definir pausa de ${m} min`}"
+                            >${m}m</button>
+                          `;
+                        })
+                        .join("")}
+                    </div>
+                    <button
                       type="button"
-                      class="pomo-break-pill${!breakPresets.includes(snap.breakDurationMin) ? " active" : ""}"
+                      class="icon-btn pomo-break-edit-btn"
                       id="btn-pomo-edit-break"
-                      title="Personalizar duração da pausa"
-                    >${!breakPresets.includes(snap.breakDurationMin) ? `${snap.breakDurationMin}m` : "Outro"}</button>`
+                      title="Personalizar pausa"
+                      aria-label="Personalizar pausa"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 20h9"/>
+                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+                      </svg>
+                    </button>`
               }
             </div>
           </div>
 
           <div class="pomo-config-footer">
-            <button type="button" class="btn-secondary" data-pomo-close>Cancelar</button>
-            <button type="button" class="btn-primary" id="btn-pomo-start-focus">
+            <button type="button" class="pomo-cancel-ghost" data-pomo-close>Cancelar</button>
+            <button type="button" class="pomo-start-primary" id="btn-pomo-start-focus">
               ▶ Iniciar foco
             </button>
           </div>
@@ -1037,7 +1375,24 @@ function bindPomodoroEvents(scope: HTMLElement): void {
   scope
     .querySelector("#pomo-config-backdrop")
     ?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) pomodoro.cancel();
+      if (e.target === e.currentTarget) {
+        pomoTargetPickerOpen = false;
+        pomodoro.cancel();
+      } else if (
+        pomoTargetPickerOpen &&
+        !(e.target as HTMLElement).closest(".pomo-target-dropdown")
+      ) {
+        pomoTargetPickerOpen = false;
+        renderPomodoroOverlay();
+      }
+    });
+
+  scope
+    .querySelector("#btn-pomo-toggle-target-picker")
+    ?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      pomoTargetPickerOpen = !pomoTargetPickerOpen;
+      renderPomodoroOverlay();
     });
 
   scope
@@ -1065,6 +1420,30 @@ function bindPomodoroEvents(scope: HTMLElement): void {
     );
 
   scope
+    .querySelectorAll<HTMLButtonElement>("[data-pomo-pick-target]")
+    .forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const picked = btn.dataset.pomoPickTarget ?? "free";
+        pomoTargetPickerOpen = false;
+        if (picked === "free") {
+          openFreeFocusModal();
+          return;
+        }
+        if (picked.startsWith("habit:")) {
+          openHabitFocus(picked.slice("habit:".length), getTodayISO());
+          pomoConfigAllowPicker = true;
+          renderPomodoroOverlay();
+          return;
+        }
+        if (picked.startsWith("task:")) {
+          openTaskFocus(picked.slice("task:".length));
+          pomoConfigAllowPicker = true;
+          renderPomodoroOverlay();
+        }
+      })
+    );
+
+  scope
     .querySelectorAll<HTMLButtonElement>("[data-pomo-preset-focus]")
     .forEach((btn) =>
       btn.addEventListener("click", () => {
@@ -1079,6 +1458,19 @@ function bindPomodoroEvents(scope: HTMLElement): void {
     .forEach((btn) =>
       btn.addEventListener("click", () => {
         const val = Number.parseInt(btn.dataset.pomoPresetBreak ?? "5", 10);
+        const cur = pomodoro.getSnapshot().breakDurationMin;
+        if (cur === val) {
+          editingCustomBreak = true;
+          renderPomodoroOverlay();
+          const inp = document.getElementById(
+            "input-pomo-custom-break"
+          ) as HTMLInputElement | null;
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+          return;
+        }
         editingCustomBreak = false;
         pomodoro.setBreakDuration(val);
       })
@@ -1174,6 +1566,13 @@ function bindPomodoroEvents(scope: HTMLElement): void {
     .querySelector("#btn-pomo-start-focus")
     ?.addEventListener("click", () => {
       requestNotificationPermissionIfNeeded();
+      const targetSnap = pomodoro.getSnapshot().target;
+      if (targetSnap?.kind === "task") {
+        const task = state.store.tasks.find((t) => t.id === targetSnap.id);
+        if (task && getTaskStatus(task) === "todo") {
+          void handleAutoMoveTaskToDoing(task.id);
+        }
+      }
       pomodoro.startFocus();
     });
 
@@ -1255,13 +1654,6 @@ function providerShortLabel(p: ProviderKind): string {
   if (p === "local") return "Motor Local";
   if (p === "gemini") return "Gemini";
   return "Ollama";
-}
-
-function providerStatusLabel(p: ProviderKind): string {
-  if (p === "local") return "Daijiro · Motor Local (Offline)";
-  if (p === "gemini")
-    return `Daijiro · Gemini (${state.config.gemini.model || "gemini"})`;
-  return `Daijiro · Ollama (${state.config.ollama.model || "local"})`;
 }
 
 function findProject(projectId: string | null): Project | undefined {
@@ -1484,13 +1876,75 @@ function closeSettingsModal(): void {
 // Actions
 // ============================================================================
 
-async function handleQuickAddSubmit(): Promise<void> {
-  const raw = state.quickInput.trim();
+async function createTaskFromRawText(
+  rawText: string,
+  forcedStatus?: TaskStatus
+): Promise<Task | null> {
+  const raw = rawText.trim();
+  if (!raw) return null;
+
+  const parsed = parseQuickTask(raw);
+
+  let projectId: string | null = null;
+  if (parsed.project_name) {
+    const existing = findProjectByName(parsed.project_name);
+    if (existing) {
+      projectId = existing.id;
+    } else {
+      try {
+        const created = await createProject({ name: parsed.project_name });
+        state.store.projects.push(created);
+        projectId = created.id;
+      } catch (err) {
+        showToast(`Erro ao criar projeto: ${formatError(err)}`, "error");
+        return null;
+      }
+    }
+  } else if (state.view.kind === "project") {
+    projectId = state.view.projectId;
+  }
+
+  let dueDate = parsed.due_date;
+  if (!dueDate && state.view.kind === "today") {
+    dueDate = getTodayISO();
+  }
+
+  return createTaskWithOverrides(raw, parsed, dueDate, projectId, forcedStatus);
+}
+
+async function createTaskWithOverrides(
+  raw: string,
+  parsed: ReturnType<typeof parseQuickTask>,
+  dueDate: string | null,
+  projectId: string | null,
+  forcedStatus?: TaskStatus
+): Promise<Task | null> {
+  const title = parsed.title || raw;
+  const input: CreateTaskInput = {
+    title,
+    due_date: dueDate,
+    due_time: parsed.due_time,
+    project_id: projectId,
+    priority: parsed.priority,
+    recurrence: parsed.recurrence,
+    status: forcedStatus,
+  };
+
+  try {
+    const created = await createTask(input);
+    state.store.tasks.push(created);
+    return created;
+  } catch (err) {
+    showToast(`Erro ao criar tarefa: ${formatError(err)}`, "error");
+    return null;
+  }
+}
+
+async function handleCalendarQuickAdd(): Promise<void> {
+  const raw = state.calendarQuickInput.trim();
   if (!raw) return;
 
   const parsed = parseQuickTask(raw);
-  const title = parsed.title || raw;
-
   let projectId: string | null = null;
   if (parsed.project_name) {
     const existing = findProjectByName(parsed.project_name);
@@ -1506,36 +1960,151 @@ async function handleQuickAddSubmit(): Promise<void> {
         return;
       }
     }
-  } else if (state.view.kind === "project") {
-    projectId = state.view.projectId;
   }
 
-  let dueDate = parsed.due_date;
-  if (!dueDate && state.view.kind === "today") {
-    dueDate = getTodayISO();
-  }
+  const targetDate = parsed.due_date ?? state.calendarSelectedDate;
+  const created = await createTaskWithOverrides(raw, parsed, targetDate, projectId);
+  if (!created) return;
 
-  const input: CreateTaskInput = {
-    title,
-    due_date: dueDate,
-    due_time: parsed.due_time,
-    project_id: projectId,
-    priority: parsed.priority,
-    recurrence: parsed.recurrence,
+  state.calendarQuickInput = "";
+  if (created.due_date) {
+    const dt = parseISODate(created.due_date);
+    if (dt) {
+      state.calendarSelectedDate = created.due_date;
+      state.calendarYear = dt.getFullYear();
+      state.calendarMonth = dt.getMonth();
+    }
+  }
+  render();
+  const inp = document.getElementById(
+    "input-cal-quick-add"
+  ) as HTMLInputElement | null;
+  inp?.focus();
+}
+
+async function handleRescheduleTask(
+  taskId: string,
+  targetDateISO: string
+): Promise<void> {
+  const idx = state.store.tasks.findIndex((t) => t.id === taskId);
+  if (idx === -1) return;
+
+  const prevTask = { ...state.store.tasks[idx] };
+  if (prevTask.due_date === targetDateISO) return;
+
+  const prevDate = prevTask.due_date;
+  state.store.tasks[idx] = {
+    ...prevTask,
+    due_date: targetDateISO,
   };
+  if (prevDate && state.store.daily_order?.[prevDate]) {
+    const key = `task:${taskId}`;
+    state.store.daily_order[prevDate] = state.store.daily_order[prevDate].filter(
+      (k) => k !== key
+    );
+  }
+  showToast(`Reagendada para ${formatShortDayMonth(targetDateISO)}`, "success");
+  render();
 
   try {
-    const created = await createTask(input);
-    state.store.tasks.push(created);
-    state.quickInput = "";
+    const saved = await rescheduleTask(taskId, targetDateISO);
+    const curIdx = state.store.tasks.findIndex((t) => t.id === taskId);
+    if (curIdx !== -1) state.store.tasks[curIdx] = saved;
     render();
-    focusQuickInput();
   } catch (err) {
-    showToast(`Erro ao criar tarefa: ${formatError(err)}`, "error");
+    const curIdx = state.store.tasks.findIndex((t) => t.id === taskId);
+    if (curIdx !== -1) state.store.tasks[curIdx] = prevTask;
+    render();
+    showToast(`Erro ao reagendar tarefa: ${formatError(err)}`, "error");
+  }
+}
+
+async function handleQuickAddSubmit(): Promise<void> {
+  const created = await createTaskFromRawText(state.quickInput);
+  if (!created) return;
+  state.quickInput = "";
+  render();
+  focusQuickInput();
+}
+
+async function handleAutoMoveTaskToDoing(taskId: string): Promise<void> {
+  const task = state.store.tasks.find((t) => t.id === taskId);
+  if (!task || getTaskStatus(task) !== "todo") return;
+
+  const doingIds = sortTasksForList(
+    state.store.tasks.filter((t) => t.id !== taskId && getTaskStatus(t) === "doing")
+  ).map((t) => t.id);
+  doingIds.push(taskId);
+
+  task.status = "doing";
+  task.completed = false;
+  task.completed_at = null;
+  const orderMap = new Map(doingIds.map((id, i) => [id, i + 1]));
+  for (const t of state.store.tasks) {
+    const ord = orderMap.get(t.id);
+    if (ord !== undefined) t.sort_order = ord;
+  }
+  render();
+
+  try {
+    const res = await moveTaskStatus(taskId, "doing", doingIds);
+    const idx = state.store.tasks.findIndex((t) => t.id === taskId);
+    if (idx !== -1) state.store.tasks[idx] = res.task;
+  } catch (err) {
+    showToast(`Erro ao mover tarefa: ${formatError(err)}`, "error");
+  }
+}
+
+async function handleMoveKanbanCard(
+  taskId: string,
+  fromStatus: TaskStatus,
+  toStatus: TaskStatus,
+  orderedTargetIds: string[]
+): Promise<void> {
+  const idx = state.store.tasks.findIndex((t) => t.id === taskId);
+  if (idx === -1) return;
+
+  const prevTask = { ...state.store.tasks[idx] };
+  const orderMap = new Map(orderedTargetIds.map((id, i) => [id, i + 1]));
+
+  state.store.tasks[idx] = {
+    ...state.store.tasks[idx],
+    status: toStatus,
+    completed: toStatus === "done",
+    completed_at: toStatus === "done" ? new Date().toISOString() : null,
+  };
+  for (const t of state.store.tasks) {
+    const ord = orderMap.get(t.id);
+    if (ord !== undefined) t.sort_order = ord;
+  }
+
+  if (toStatus === "done" && fromStatus !== "done") {
+    triggerDaijiroMood("happy", "Boa! Mais uma concluída.", 3500, true);
+  }
+  render();
+
+  try {
+    const res = await moveTaskStatus(taskId, toStatus, orderedTargetIds);
+    const curIdx = state.store.tasks.findIndex((t) => t.id === taskId);
+    if (curIdx !== -1) state.store.tasks[curIdx] = res.task;
+    if (res.rescheduled_to) {
+      showToast(
+        `Próxima ocorrência agendada para ${formatShortDDMM(res.rescheduled_to)}`,
+        "success"
+      );
+    }
+    render();
+  } catch (err) {
+    const curIdx = state.store.tasks.findIndex((t) => t.id === taskId);
+    if (curIdx !== -1) state.store.tasks[curIdx] = prevTask;
+    render();
+    showToast(`Erro ao mover cartão: ${formatError(err)}`, "error");
   }
 }
 
 async function handleToggleTask(id: string): Promise<void> {
+  const prevTask = state.store.tasks.find((t) => t.id === id);
+  const wasCompleted = prevTask?.completed ?? false;
   try {
     const res = await toggleTask(id);
     const idx = state.store.tasks.findIndex((t) => t.id === id);
@@ -1545,6 +2114,9 @@ async function handleToggleTask(id: string): Promise<void> {
         `Próxima ocorrência agendada para ${formatShortDDMM(res.rescheduled_to)}`,
         "success"
       );
+    }
+    if (!wasCompleted) {
+      triggerDaijiroMood("happy", "Boa! Mais uma concluída.", 3500, true);
     }
     lastToggledTaskId = id;
     render();
@@ -1757,6 +2329,8 @@ async function handleLogHabit(
   dateISO: string,
   nextValue: number
 ): Promise<void> {
+  const prevHabit = state.store.habits.find((h) => h.id === habitId);
+  const wasDone = prevHabit ? isHabitCompletedOn(prevHabit, dateISO) : false;
   try {
     const safeVal = Math.max(0, Math.round(nextValue * 100) / 100);
     const updated = await logHabit(habitId, dateISO, safeVal);
@@ -1768,6 +2342,9 @@ async function handleLogHabit(
     ) {
       state.activeReminderHabitId = null;
       renderReminderToast();
+    }
+    if (!wasDone && dateISO === getTodayISO() && isHabitCompletedOn(updated, dateISO)) {
+      triggerDaijiroMood("happy", "Boa! Meta de hábito concluída.", 3500, true);
     }
     render();
   } catch (err) {
@@ -2132,6 +2709,19 @@ function renderSidebar(): string {
               <span class="nav-item-label">Em breve</span>
             </span>
             ${counts.upcoming > 0 ? `<span class="nav-count">${counts.upcoming}</span>` : ""}
+          </button>
+
+          <button type="button" class="nav-item${isViewActive("calendar") ? " active" : ""}" data-nav="calendar">
+            <span class="nav-item-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="18" rx="2"/>
+                <line x1="16" y1="2" x2="16" y2="6"/>
+                <line x1="8" y1="2" x2="8" y2="6"/>
+                <line x1="3" y1="10" x2="21" y2="10"/>
+                <rect x="7" y="14" width="3" height="3" rx="0.5"/>
+              </svg>
+              <span class="nav-item-label">Calendário</span>
+            </span>
           </button>
 
           <button type="button" class="nav-item${isViewActive("habits") ? " active" : ""}" data-nav="habits">
@@ -2529,11 +3119,99 @@ function renderTaskItem(
       `<span class="meta-chip focus-time" title="Tempo focado acumulado">⏱ ${task.focused_minutes}m</span>`
     );
   }
+  if (!task.completed && getTaskStatus(task) === "doing") {
+    metaChips.push(
+      `<span class="meta-chip doing-indicator">• em andamento</span>`
+    );
+  }
 
   const checkPrioClass = task.priority < 4 ? ` p${task.priority}` : "";
-
   const detailPanel = isExpanded
-    ? `
+    ? renderTaskDetailPanel(task, subtasksDone, subtasksTotal)
+    : "";
+
+  const dndAttrs = dndKey
+    ? ` data-dnd-key="${escapeHtml(dndKey)}"`
+    : "";
+  const dragHandleHtml = dndKey
+    ? `<span class="drag-handle" title="Arrastar para reordenar" aria-hidden="true">${DRAG_HANDLE_SVG}</span>`
+    : "";
+  const checkPopClass = lastToggledTaskId === task.id ? " pop" : "";
+
+  return `
+    <div class="task-item timeline-block${dndKey ? " dnd-item" : ""}${isExpanded ? " expanded" : ""}"${dndAttrs}>
+      <div class="task-row${task.completed ? " completed" : ""}">
+        ${dragHandleHtml}
+        <input
+          type="checkbox"
+          class="task-check${checkPrioClass}${checkPopClass}"
+          data-toggle-task="${escapeHtml(task.id)}"
+          ${task.completed ? "checked" : ""}
+          aria-label="Concluir tarefa"
+        />
+        <div class="task-body">
+          <div class="task-top-line">
+            ${
+              isEditing
+                ? `<input
+                    type="text"
+                    class="task-inline-input"
+                    id="active-task-edit"
+                    data-edit-task-id="${escapeHtml(task.id)}"
+                    value="${escapeHtml(task.title)}"
+                  />`
+                : `<span class="task-title" data-start-edit-task="${escapeHtml(task.id)}" title="Clique para editar título">${escapeHtml(task.title)}</span>`
+            }
+          </div>
+          ${
+            metaChips.length > 0
+              ? `<div class="task-meta">${metaChips.join("")}</div>`
+              : ""
+          }
+        </div>
+        <div class="task-row-actions">
+          ${
+            !task.completed
+              ? `
+            <button
+              type="button"
+              class="icon-btn task-focus-btn"
+              data-start-focus-task="${escapeHtml(task.id)}"
+              title="Focar nesta tarefa (Pomodoro)"
+              aria-label="Focar nesta tarefa"
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4"/>
+              </svg>
+            </button>
+          `
+              : ""
+          }
+          <button
+            type="button"
+            class="icon-btn"
+            data-toggle-detail="${escapeHtml(task.id)}"
+            title="${isExpanded ? "Fechar detalhes" : "Editar detalhes, notas e subtarefas"}"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="1"/>
+              <circle cx="19" cy="12" r="1"/>
+              <circle cx="5" cy="12" r="1"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      ${detailPanel}
+    </div>
+  `;
+}
+
+function renderTaskDetailPanel(
+  task: Task,
+  subtasksDone: number,
+  subtasksTotal: number
+): string {
+  return `
       <div class="task-detail-panel">
         <div class="detail-grid">
           <div class="detail-field">
@@ -2653,83 +3331,7 @@ function renderTaskItem(
           </button>
         </div>
       </div>
-    `
-    : "";
-
-  const dndAttrs = dndKey
-    ? ` data-dnd-key="${escapeHtml(dndKey)}"`
-    : "";
-  const dragHandleHtml = dndKey
-    ? `<span class="drag-handle" title="Arrastar para reordenar" aria-hidden="true">${DRAG_HANDLE_SVG}</span>`
-    : "";
-  const checkPopClass = lastToggledTaskId === task.id ? " pop" : "";
-
-  return `
-    <div class="task-item timeline-block${dndKey ? " dnd-item" : ""}${isExpanded ? " expanded" : ""}"${dndAttrs}>
-      <div class="task-row${task.completed ? " completed" : ""}">
-        ${dragHandleHtml}
-        <input
-          type="checkbox"
-          class="task-check${checkPrioClass}${checkPopClass}"
-          data-toggle-task="${escapeHtml(task.id)}"
-          ${task.completed ? "checked" : ""}
-          aria-label="Concluir tarefa"
-        />
-        <div class="task-body">
-          <div class="task-top-line">
-            ${
-              isEditing
-                ? `<input
-                    type="text"
-                    class="task-inline-input"
-                    id="active-task-edit"
-                    data-edit-task-id="${escapeHtml(task.id)}"
-                    value="${escapeHtml(task.title)}"
-                  />`
-                : `<span class="task-title" data-start-edit-task="${escapeHtml(task.id)}" title="Clique para editar título">${escapeHtml(task.title)}</span>`
-            }
-          </div>
-          ${
-            metaChips.length > 0
-              ? `<div class="task-meta">${metaChips.join("")}</div>`
-              : ""
-          }
-        </div>
-        <div class="task-row-actions">
-          ${
-            !task.completed
-              ? `
-            <button
-              type="button"
-              class="icon-btn task-focus-btn"
-              data-start-focus-task="${escapeHtml(task.id)}"
-              title="Focar nesta tarefa (Pomodoro)"
-              aria-label="Focar nesta tarefa"
-            >
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <polygon points="6 4 20 12 6 20 6 4"/>
-              </svg>
-            </button>
-          `
-              : ""
-          }
-          <button
-            type="button"
-            class="icon-btn"
-            data-toggle-detail="${escapeHtml(task.id)}"
-            title="${isExpanded ? "Fechar detalhes" : "Editar detalhes, notas e subtarefas"}"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="1"/>
-              <circle cx="19" cy="12" r="1"/>
-              <circle cx="5" cy="12" r="1"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-      ${detailPanel}
-    </div>
-  `;
+    `;
 }
 
 function renderTaskSection(
@@ -2946,7 +3548,8 @@ function renderUpcomingContent(): string {
 function renderHabitControls(
   habit: Habit,
   dateISO: string,
-  contextPrefix: "today" | "habits"
+  contextPrefix: "today" | "habits",
+  allowFocus = true
 ): string {
   const current = getHabitValue(habit, dateISO);
   const goal = getHabitGoal(habit);
@@ -3037,14 +3640,18 @@ function renderHabitControls(
                 title="Clique para editar valor"
               >${formatHabitNumber(current)} / ${formatHabitNumber(goal)} ${escapeHtml(unit)}</button>`
         }
-        <button
+        ${
+          allowFocus
+            ? `<button
           type="button"
           class="habit-focus-btn"
           data-start-focus-habit="${escapeHtml(habit.id)}"
           data-habit-date="${escapeHtml(dateISO)}"
           title="Iniciar foco (Pomodoro)"
           aria-label="Iniciar foco em ${escapeHtml(habit.name)}"
-        >▶</button>
+        >▶</button>`
+            : ""
+        }
       </div>
     `;
   }
@@ -3206,6 +3813,697 @@ function renderHabitsView(): string {
   return `<div class="habits-grid" data-dnd-container="habits">${cardsHtml}</div>`;
 }
 
+function isBoardViewSupported(kind: ActiveView["kind"]): boolean {
+  return kind === "today" || kind === "inbox" || kind === "project";
+}
+
+function isBoardModeActive(): boolean {
+  return isBoardViewSupported(state.view.kind) && state.layoutMode === "board";
+}
+
+function localDateFromISO(iso: string | null): string | null {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return null;
+  return formatDateISO(dt);
+}
+
+function renderLayoutSwitch(): string {
+  return `
+    <div class="view-mode-switch" role="tablist" aria-label="Modo de visualização">
+      <button
+        type="button"
+        role="tab"
+        aria-selected="${state.layoutMode === "list"}"
+        class="view-mode-btn${state.layoutMode === "list" ? " active" : ""}"
+        data-layout-mode="list"
+      >Lista</button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected="${state.layoutMode === "board"}"
+        class="view-mode-btn${state.layoutMode === "board" ? " active" : ""}"
+        data-layout-mode="board"
+      >Quadro</button>
+    </div>
+  `;
+}
+
+function renderBoardHabitsStrip(todayIso: string): string {
+  const now = new Date();
+  const todayHabits = sortHabitsByOrder(state.store.habits ?? []).filter((h) =>
+    isHabitScheduledOn(h, now)
+  );
+  if (todayHabits.length === 0) return "";
+
+  const doneCount = todayHabits.filter((h) =>
+    isHabitCompletedOn(h, todayIso)
+  ).length;
+
+  const itemsHtml = state.boardHabitsCollapsed
+    ? ""
+    : `
+      <div class="board-habits-row">
+        ${todayHabits
+          .map((habit) => {
+            const done = isHabitCompletedOn(habit, todayIso);
+            return `
+              <div class="board-habit-pill${done ? " done" : ""}">
+                <span
+                  class="habit-icon-badge sm"
+                  style="color:${escapeHtml(habit.color)};background-color:${hexToRgba(habit.color, 0.14)};border-color:${hexToRgba(habit.color, 0.3)}"
+                >
+                  ${renderHabitIconSvg(habit.icon, 13)}
+                </span>
+                <span class="board-habit-name">${escapeHtml(habit.name)}</span>
+                ${
+                  habit.reminder_time
+                    ? `<span class="meta-chip time">${escapeHtml(habit.reminder_time)}</span>`
+                    : ""
+                }
+                ${renderHabitControls(habit, todayIso, "today")}
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `;
+
+  return `
+    <section class="board-habits-strip">
+      <button
+        type="button"
+        class="board-habits-toggle"
+        data-toggle-board-habits
+        aria-expanded="${!state.boardHabitsCollapsed}"
+      >
+        <span class="board-habits-title">Hábitos de hoje · ${doneCount}/${todayHabits.length}</span>
+        <span class="board-habits-chevron">${state.boardHabitsCollapsed ? "▸" : "▾"}</span>
+      </button>
+      ${itemsHtml}
+    </section>
+  `;
+}
+
+function renderKanbanCard(
+  task: Task,
+  options: { showDate: boolean; showProject: boolean }
+): string {
+  const todayIso = getTodayISO();
+  const isEditing = state.editingTaskId === task.id;
+  const isExpanded = state.expandedTaskId === task.id;
+  const project = findProject(task.project_id);
+  const isOverdue = !task.completed && Boolean(task.due_date && task.due_date < todayIso);
+  const subtasksTotal = task.subtasks.length;
+  const subtasksDone = task.subtasks.filter((s) => s.completed).length;
+
+  const metaChips: string[] = [];
+  if (task.due_time) {
+    metaChips.push(`<span class="meta-chip time">${escapeHtml(task.due_time)}</span>`);
+  }
+  if ((options.showDate || isOverdue) && task.due_date) {
+    metaChips.push(
+      `<span class="meta-chip${isOverdue ? " overdue" : ""}">${escapeHtml(formatHumanDate(task.due_date))}</span>`
+    );
+  }
+  if (options.showProject && project) {
+    metaChips.push(
+      `<span class="meta-chip project"><span class="project-dot" style="background:${escapeHtml(project.color)}"></span>#${escapeHtml(project.name)}</span>`
+    );
+  }
+  if (task.priority < 4) {
+    metaChips.push(
+      `<span class="meta-chip prio-p${task.priority}">p${task.priority}</span>`
+    );
+  }
+  const recLabel = formatRecurrenceLabel(task.recurrence);
+  if (recLabel) {
+    metaChips.push(
+      `<span class="meta-chip recurrence" title="${escapeHtml(recLabel)}">↻</span>`
+    );
+  }
+  if (subtasksTotal > 0) {
+    metaChips.push(`<span class="meta-chip">${subtasksDone}/${subtasksTotal}</span>`);
+  }
+  if ((task.focused_minutes ?? 0) > 0) {
+    metaChips.push(
+      `<span class="meta-chip focus-time" title="Tempo focado acumulado">⏱ ${task.focused_minutes}m</span>`
+    );
+  }
+
+  const checkPrioClass = task.priority < 4 ? ` p${task.priority}` : "";
+  const checkPopClass = lastToggledTaskId === task.id ? " pop" : "";
+  const detailPanel = isExpanded
+    ? renderTaskDetailPanel(task, subtasksDone, subtasksTotal)
+    : "";
+
+  return `
+    <div
+      class="kanban-card${task.completed ? " completed" : ""}${isExpanded ? " expanded" : ""}"
+      data-kanban-task-id="${escapeHtml(task.id)}"
+    >
+      <div class="kanban-card-main">
+        <input
+          type="checkbox"
+          class="task-check kanban-check${checkPrioClass}${checkPopClass}"
+          data-toggle-task="${escapeHtml(task.id)}"
+          ${task.completed ? "checked" : ""}
+          aria-label="Concluir tarefa"
+        />
+        <div class="kanban-card-body">
+          ${
+            isEditing
+              ? `<input
+                  type="text"
+                  class="task-inline-input kanban-inline-input"
+                  id="active-task-edit"
+                  data-edit-task-id="${escapeHtml(task.id)}"
+                  value="${escapeHtml(task.title)}"
+                />`
+              : `<span class="kanban-card-title" data-start-edit-task="${escapeHtml(task.id)}" title="Clique para editar título">${escapeHtml(task.title)}</span>`
+          }
+          ${
+            metaChips.length > 0
+              ? `<div class="kanban-card-meta">${metaChips.join("")}</div>`
+              : ""
+          }
+        </div>
+        <div class="kanban-card-actions">
+          ${
+            !task.completed
+              ? `
+            <button
+              type="button"
+              class="icon-btn task-focus-btn"
+              data-start-focus-task="${escapeHtml(task.id)}"
+              title="Focar nesta tarefa (Pomodoro)"
+              aria-label="Focar nesta tarefa"
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4"/>
+              </svg>
+            </button>
+          `
+              : ""
+          }
+          <button
+            type="button"
+            class="icon-btn"
+            data-toggle-detail="${escapeHtml(task.id)}"
+            title="${isExpanded ? "Fechar detalhes" : "Editar detalhes"}"
+            aria-label="Editar detalhes"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="1"/>
+              <circle cx="19" cy="12" r="1"/>
+              <circle cx="5" cy="12" r="1"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="icon-btn kanban-delete-btn"
+            data-delete-task="${escapeHtml(task.id)}"
+            title="Excluir tarefa"
+            aria-label="Excluir tarefa"
+          >×</button>
+        </div>
+      </div>
+      ${detailPanel}
+    </div>
+  `;
+}
+
+function renderKanbanBoard(
+  tasks: Task[],
+  options: { showDate: boolean; showProject: boolean }
+): string {
+  const todoTasks = sortTasksForList(
+    tasks.filter((t) => getTaskStatus(t) === "todo")
+  );
+  const doingTasks = sortTasksForList(
+    tasks.filter((t) => getTaskStatus(t) === "doing")
+  );
+  const doneTasks = tasks
+    .filter((t) => getTaskStatus(t) === "done")
+    .sort((a, b) => {
+      const oa =
+        a.sort_order && a.sort_order > 0
+          ? a.sort_order
+          : Number.MAX_SAFE_INTEGER;
+      const ob =
+        b.sort_order && b.sort_order > 0
+          ? b.sort_order
+          : Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+      return (b.completed_at ?? b.created_at).localeCompare(
+        a.completed_at ?? a.created_at
+      );
+    });
+
+  const columns: {
+    status: TaskStatus;
+    title: string;
+    dotColor: string;
+    items: Task[];
+    allowAdd: boolean;
+  }[] = [
+    {
+      status: "todo",
+      title: "Início",
+      dotColor: "#8f939e",
+      items: todoTasks,
+      allowAdd: true,
+    },
+    {
+      status: "doing",
+      title: "Em andamento",
+      dotColor: "#d4a853",
+      items: doingTasks,
+      allowAdd: true,
+    },
+    {
+      status: "done",
+      title: "Concluído",
+      dotColor: "#7ec2aa",
+      items: doneTasks,
+      allowAdd: false,
+    },
+  ];
+
+  const colsHtml = columns
+    .map((col) => {
+      const isAddingHere = state.boardAddingCol === col.status;
+      const addFooterHtml = col.allowAdd
+        ? isAddingHere
+          ? `
+            <form class="kanban-add-form" data-kanban-add-form="${col.status}">
+              <input
+                type="text"
+                id="input-kanban-add"
+                class="kanban-add-input"
+                data-kanban-add-input="${col.status}"
+                placeholder="Nova tarefa... (ex: revisar às 15h)"
+                value="${escapeHtml(state.boardAddingText)}"
+                autocomplete="off"
+              />
+              <div class="kanban-add-actions">
+                <button type="submit" class="btn-primary btn-xs">Adicionar</button>
+                <button type="button" class="btn-ghost-xs" data-kanban-add-cancel>Cancelar</button>
+              </div>
+            </form>
+          `
+          : `
+            <button
+              type="button"
+              class="kanban-add-trigger"
+              data-kanban-add-open="${col.status}"
+            >
+              + Adicionar tarefa
+            </button>
+          `
+        : "";
+
+      return `
+        <section class="kanban-col" data-kanban-col-root="${col.status}">
+          <header class="kanban-col-head">
+            <span class="kanban-col-title-wrap">
+              <span class="kanban-col-dot" style="background:${col.dotColor}"></span>
+              <span class="kanban-col-title">${col.title}</span>
+            </span>
+            <span class="kanban-col-count">${col.items.length}</span>
+          </header>
+          <div class="kanban-col-cards" data-kanban-col="${col.status}">
+            ${col.items.map((t) => renderKanbanCard(t, options)).join("")}
+          </div>
+          ${addFooterHtml}
+        </section>
+      `;
+    })
+    .join("");
+
+  return `<div class="kanban-board">${colsHtml}</div>`;
+}
+
+function getTasksForCalendarDate(dateISO: string): Task[] {
+  const matches = state.store.tasks.filter((t) => t.due_date === dateISO);
+  return [...matches].sort((a, b) => {
+    if (a.completed !== b.completed) return a.completed ? 1 : -1;
+    const ta = a.due_time ?? "99:99";
+    const tb = b.due_time ?? "99:99";
+    if (ta !== tb) return ta.localeCompare(tb);
+    const oa = a.sort_order && a.sort_order > 0 ? a.sort_order : Number.MAX_SAFE_INTEGER;
+    const ob = b.sort_order && b.sort_order > 0 ? b.sort_order : Number.MAX_SAFE_INTEGER;
+    if (oa !== ob) return oa - ob;
+    return a.priority - b.priority;
+  });
+}
+
+function renderCalendarFilterSwitch(): string {
+  const items: { id: CalendarFilter; label: string }[] = [
+    { id: "all", label: "Tudo" },
+    { id: "tasks", label: "Tarefas" },
+    { id: "habits", label: "Hábitos" },
+  ];
+  return `
+    <div class="view-mode-switch" role="tablist" aria-label="Filtro do calendário">
+      ${items
+        .map(
+          (item) => `
+        <button
+          type="button"
+          role="tab"
+          aria-selected="${state.calendarFilter === item.id}"
+          class="view-mode-btn${state.calendarFilter === item.id ? " active" : ""}"
+          data-cal-filter="${item.id}"
+        >${item.label}</button>
+      `
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+function renderCalendarView(): string {
+  const todayIso = getTodayISO();
+  const cells = buildMonthGrid(state.calendarYear, state.calendarMonth, todayIso);
+  const allHabits = sortHabitsByOrder(state.store.habits ?? []);
+  const showTasks = state.calendarFilter !== "habits";
+  const showHabits = state.calendarFilter !== "tasks";
+
+  const weekdayHeadersHtml = HABIT_WEEKDAY_LABELS.map(
+    (lbl) => `<div class="cal-weekday">${lbl}</div>`
+  ).join("");
+
+  const gridCellsHtml = cells
+    .map((cell) => {
+      const isSelected = cell.dateISO === state.calendarSelectedDate;
+      const dow = jsDateToHabitDow(cell.date);
+      const dayTasks = showTasks ? getTasksForCalendarDate(cell.dateISO) : [];
+      const dayHabits = showHabits
+        ? allHabits.filter((h) => h.days_of_week.includes(dow))
+        : [];
+      const isFuture = cell.dateISO > todayIso;
+
+      const visibleTasks = dayTasks.slice(0, 2);
+      const extraCount = dayTasks.length - visibleTasks.length;
+
+      const miniTasksHtml = visibleTasks
+        .map((t) => {
+          const isOverdue = !t.completed && cell.dateISO < todayIso;
+          return `
+            <div
+              class="cal-mini-task${t.completed ? " done" : ""}${isOverdue ? " overdue" : ""}"
+              data-cal-drag-task="${escapeHtml(t.id)}"
+              data-cal-task-date="${escapeHtml(cell.dateISO)}"
+              data-cal-task-title="${escapeHtml(t.title)}"
+              title="${escapeHtml(t.title)}"
+            >
+              ${t.due_time ? `<span class="cal-mini-time">${escapeHtml(t.due_time)}</span>` : ""}
+              <span class="cal-mini-title">${escapeHtml(t.title)}</span>
+            </div>
+          `;
+        })
+        .join("");
+
+      const moreHtml =
+        extraCount > 0
+          ? `<div class="cal-more-count">+${extraCount} mais</div>`
+          : "";
+
+      const habitDotsHtml =
+        dayHabits.length > 0
+          ? `
+            <div class="cal-habit-dots">
+              ${dayHabits
+                .map((h) => {
+                  const done = isHabitCompletedOn(h, cell.dateISO);
+                  const dotClass = done ? "done" : isFuture ? "future" : "pending";
+                  const style = done
+                    ? `background-color:${escapeHtml(h.color)};border-color:${escapeHtml(h.color)};`
+                    : `border-color:${escapeHtml(h.color)};`;
+                  return `<span class="cal-habit-dot ${dotClass}" style="${style}" title="${escapeHtml(h.name)}"></span>`;
+                })
+                .join("")}
+            </div>
+          `
+          : "";
+
+      return `
+        <div
+          class="cal-cell${cell.inCurrentMonth ? "" : " outside"}${isSelected ? " selected" : ""}${cell.isToday ? " today" : ""}"
+          data-cal-date="${cell.dateISO}"
+          role="button"
+          tabindex="0"
+          aria-label="${escapeHtml(formatCalendarDayHeading(cell.dateISO))}"
+          aria-pressed="${isSelected}"
+        >
+          <div class="cal-cell-top">
+            <span class="cal-day-num${cell.isToday ? " is-today" : ""}">${cell.dayNumber}</span>
+          </div>
+          <div class="cal-cell-tasks">
+            ${miniTasksHtml}
+            ${moreHtml}
+          </div>
+          ${habitDotsHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  // Painel lateral do dia selecionado
+  const selDate = state.calendarSelectedDate;
+  const selObj = parseISODate(selDate) ?? new Date();
+  const selDow = jsDateToHabitDow(selObj);
+  const relBadge = getDateRelationBadge(selDate, todayIso);
+  const selIsFuture = selDate > todayIso;
+  const selIsToday = selDate === todayIso;
+
+  const selTasks = showTasks ? getTasksForCalendarDate(selDate) : [];
+  const selHabits = showHabits
+    ? allHabits.filter((h) => h.days_of_week.includes(selDow))
+    : [];
+
+  const tasksSectionHtml = showTasks
+    ? `
+      <section class="cal-panel-section">
+        <div class="cal-panel-section-head">
+          <span>Tarefas</span>
+          <span class="task-section-count">${selTasks.length}</span>
+        </div>
+        ${
+          selTasks.length === 0
+            ? `<div class="cal-panel-empty">Nenhuma tarefa neste dia.</div>`
+            : `<div class="cal-panel-tasks">
+                ${selTasks
+                  .map((task) => {
+                    const project = findProject(task.project_id);
+                    const isEditing = state.editingTaskId === task.id;
+                    const isExpanded = state.expandedTaskId === task.id;
+                    const isOverdue = !task.completed && selDate < todayIso;
+                    const subtasksTotal = task.subtasks.length;
+                    const subtasksDone = task.subtasks.filter((s) => s.completed).length;
+                    const checkPrioClass = task.priority < 4 ? ` p${task.priority}` : "";
+                    const checkPopClass = lastToggledTaskId === task.id ? " pop" : "";
+
+                    const chips: string[] = [];
+                    if (task.due_time) {
+                      chips.push(
+                        `<span class="meta-chip time${isOverdue ? " overdue" : ""}">${escapeHtml(task.due_time)}</span>`
+                      );
+                    }
+                    if (project) {
+                      chips.push(
+                        `<span class="meta-chip project"><span class="project-dot" style="background:${escapeHtml(project.color)}"></span>#${escapeHtml(project.name)}</span>`
+                      );
+                    }
+                    if (!task.completed && getTaskStatus(task) === "doing") {
+                      chips.push(`<span class="meta-chip doing-indicator">• em andamento</span>`);
+                    }
+                    if (task.priority < 4) {
+                      chips.push(`<span class="meta-chip prio-p${task.priority}">p${task.priority}</span>`);
+                    }
+                    if ((task.focused_minutes ?? 0) > 0) {
+                      chips.push(`<span class="meta-chip focus-time">⏱ ${task.focused_minutes}m</span>`);
+                    }
+                    if (subtasksTotal > 0) {
+                      chips.push(`<span class="meta-chip">${subtasksDone}/${subtasksTotal}</span>`);
+                    }
+
+                    return `
+                      <div
+                        class="cal-task-card${task.completed ? " completed" : ""}${isExpanded ? " expanded" : ""}"
+                        data-cal-drag-task="${escapeHtml(task.id)}"
+                        data-cal-task-date="${escapeHtml(selDate)}"
+                        data-cal-task-title="${escapeHtml(task.title)}"
+                      >
+                        <div class="cal-task-row">
+                          <input
+                            type="checkbox"
+                            class="task-check cal-check${checkPrioClass}${checkPopClass}"
+                            data-toggle-task="${escapeHtml(task.id)}"
+                            ${task.completed ? "checked" : ""}
+                            aria-label="Concluir tarefa"
+                          />
+                          <div class="cal-task-body">
+                            ${
+                              isEditing
+                                ? `<input
+                                    type="text"
+                                    class="task-inline-input kanban-inline-input"
+                                    id="active-task-edit"
+                                    data-edit-task-id="${escapeHtml(task.id)}"
+                                    value="${escapeHtml(task.title)}"
+                                  />`
+                                : `<span class="cal-task-title" data-start-edit-task="${escapeHtml(task.id)}" title="Clique para editar título">${escapeHtml(task.title)}</span>`
+                            }
+                            ${
+                              chips.length > 0
+                                ? `<div class="cal-task-meta">${chips.join("")}</div>`
+                                : ""
+                            }
+                          </div>
+                          <div class="cal-task-actions">
+                            ${
+                              !task.completed
+                                ? `
+                              <button
+                                type="button"
+                                class="icon-btn task-focus-btn"
+                                data-start-focus-task="${escapeHtml(task.id)}"
+                                title="Focar nesta tarefa (Pomodoro)"
+                                aria-label="Focar nesta tarefa"
+                              >
+                                <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                  <polygon points="6 4 20 12 6 20 6 4"/>
+                                </svg>
+                              </button>
+                            `
+                                : ""
+                            }
+                            <button
+                              type="button"
+                              class="icon-btn"
+                              data-toggle-detail="${escapeHtml(task.id)}"
+                              title="Editar detalhes"
+                              aria-label="Editar detalhes"
+                            >
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <circle cx="12" cy="12" r="1"/>
+                                <circle cx="19" cy="12" r="1"/>
+                                <circle cx="5" cy="12" r="1"/>
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              class="icon-btn kanban-delete-btn"
+                              data-delete-task="${escapeHtml(task.id)}"
+                              title="Excluir tarefa"
+                              aria-label="Excluir tarefa"
+                            >×</button>
+                          </div>
+                        </div>
+                        ${isExpanded ? renderTaskDetailPanel(task, subtasksDone, subtasksTotal) : ""}
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>`
+        }
+      </section>
+    `
+    : "";
+
+  const habitsSectionHtml = showHabits
+    ? `
+      <section class="cal-panel-section">
+        <div class="cal-panel-section-head">
+          <span>Hábitos</span>
+          <span class="task-section-count">${selHabits.length}</span>
+        </div>
+        ${
+          selIsFuture && selHabits.length > 0
+            ? `<div class="cal-future-note">Previsto para este dia (somente leitura)</div>`
+            : ""
+        }
+        ${
+          selHabits.length === 0
+            ? `<div class="cal-panel-empty">Nenhum hábito previsto para este dia.</div>`
+            : `<div class="cal-panel-habits">
+                ${selHabits
+                  .map((habit) => {
+                    const done = isHabitCompletedOn(habit, selDate);
+                    const goal = getHabitGoal(habit);
+                    const unit = habit.unit ? ` ${habit.unit}` : "";
+                    return `
+                      <div class="cal-habit-card${done ? " done" : ""}${selIsFuture ? " future" : ""}">
+                        <div class="cal-habit-top">
+                          <span
+                            class="habit-icon-badge sm"
+                            style="color:${escapeHtml(habit.color)};background-color:${hexToRgba(habit.color, 0.14)};border-color:${hexToRgba(habit.color, 0.3)}"
+                          >
+                            ${renderHabitIconSvg(habit.icon, 13)}
+                          </span>
+                          <div class="cal-habit-info">
+                            <span class="cal-habit-name">${escapeHtml(habit.name)}</span>
+                            ${
+                              habit.reminder_time
+                                ? `<span class="meta-chip time">${escapeHtml(habit.reminder_time)}</span>`
+                                : ""
+                            }
+                          </div>
+                        </div>
+                        ${
+                          selIsFuture
+                            ? `<div class="cal-habit-preview-meta">${
+                                habit.measure_type === "boolean"
+                                  ? "Sim/Não"
+                                  : `Meta: ${formatHabitNumber(goal)}${escapeHtml(unit)}`
+                              }</div>`
+                            : renderHabitControls(habit, selDate, "today", selIsToday)
+                        }
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>`
+        }
+      </section>
+    `
+    : "";
+
+  return `
+    <div class="calendar-layout">
+      <div class="cal-grid-wrap">
+        <div class="cal-weekdays">${weekdayHeadersHtml}</div>
+        <div class="cal-grid">${gridCellsHtml}</div>
+      </div>
+
+      <aside class="cal-day-panel" aria-label="Detalhes do dia selecionado">
+        <div class="cal-panel-head">
+          <h2 class="cal-panel-title">${escapeHtml(formatCalendarDayHeading(selDate))}</h2>
+          <span class="cal-rel-badge ${relBadge.kind}">${escapeHtml(relBadge.label)}</span>
+        </div>
+
+        <form class="cal-quick-form" id="form-cal-quick-add">
+          <input
+            type="text"
+            id="input-cal-quick-add"
+            class="cal-quick-input"
+            placeholder="+ Nova tarefa para este dia..."
+            value="${escapeHtml(state.calendarQuickInput)}"
+            autocomplete="off"
+          />
+        </form>
+
+        <div class="cal-panel-scroll">
+          ${tasksSectionHtml}
+          ${habitsSectionHtml}
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
 function renderMainContent(): string {
   const todayIso = getTodayISO();
   const todayPretty = new Intl.DateTimeFormat("pt-BR", {
@@ -3220,13 +4518,22 @@ function renderMainContent(): string {
 
   if (state.view.kind === "inbox") {
     headerLeftHtml = `<h1 class="view-title">Entrada</h1>`;
-    const tasks = sortTasksForList(
-      getPendingTasks().filter((t) => !t.project_id)
-    );
-    bodyHtml =
-      tasks.length === 0
-        ? `<div class="empty-state">Entrada limpa.<br/>Capture tarefas rápidas com Q ou cole uma rotina com Ctrl+Shift+V.</div>`
-        : `<div class="task-list" data-dnd-container="tasks">${tasks.map((t) => renderTaskItem(t, true, false, t.id)).join("")}</div>`;
+    headerRightExtra = renderLayoutSwitch();
+    if (state.layoutMode === "board") {
+      const inboxAll = state.store.tasks.filter((t) => !t.project_id);
+      bodyHtml = renderKanbanBoard(inboxAll, {
+        showDate: true,
+        showProject: false,
+      });
+    } else {
+      const tasks = sortTasksForList(
+        getPendingTasks().filter((t) => !t.project_id)
+      );
+      bodyHtml =
+        tasks.length === 0
+          ? `<div class="empty-state">Entrada limpa.<br/>Capture tarefas rápidas com Q ou cole uma rotina com Ctrl+Shift+V.</div>`
+          : `<div class="task-list" data-dnd-container="tasks">${tasks.map((t) => renderTaskItem(t, true, false, t.id)).join("")}</div>`;
+    }
   } else if (state.view.kind === "today") {
     headerLeftHtml = `
       <h1 class="view-title">
@@ -3234,32 +4541,74 @@ function renderMainContent(): string {
         <span class="view-date-sub">${escapeHtml(todayPretty)}</span>
       </h1>
     `;
-    const pending = sortTasksChronologically(getPendingTasks());
-    const overdue = pending.filter(
-      (t) => t.due_date !== null && t.due_date < todayIso
-    );
-    const todayBlocks = getDailyTimelineBlocks(todayIso);
+    headerRightExtra = renderLayoutSwitch();
 
-    if (overdue.length === 0 && todayBlocks.length === 0) {
-      bodyHtml = `<div class="empty-state">Nada agendado para hoje.<br/>Adicione uma tarefa acima ou importe sua rotina do dia.</div>`;
-    } else {
+    if (state.layoutMode === "board") {
+      const todayBoardTasks = state.store.tasks.filter((t) => {
+        if (!t.completed) {
+          return t.due_date !== null && t.due_date <= todayIso;
+        }
+        return (
+          t.due_date === todayIso || localDateFromISO(t.completed_at) === todayIso
+        );
+      });
       bodyHtml = [
-        renderTaskSection("Atrasadas", overdue, {
-          overdue: true,
-          showDate: true,
+        renderBoardHabitsStrip(todayIso),
+        renderKanbanBoard(todayBoardTasks, {
+          showDate: false,
           showProject: true,
         }),
-        todayBlocks.length > 0
-          ? renderDailyTimelineSection("Hoje", todayIso, todayBlocks, {
-              showDate: false,
-              showProject: true,
-            })
-          : "",
       ].join("");
+    } else {
+      const pending = sortTasksChronologically(getPendingTasks());
+      const overdue = pending.filter(
+        (t) => t.due_date !== null && t.due_date < todayIso
+      );
+      const todayBlocks = getDailyTimelineBlocks(todayIso);
+
+      if (overdue.length === 0 && todayBlocks.length === 0) {
+        bodyHtml = `<div class="empty-state">Nada agendado para hoje.<br/>Adicione uma tarefa acima ou importe sua rotina do dia.</div>`;
+      } else {
+        bodyHtml = [
+          renderTaskSection("Atrasadas", overdue, {
+            overdue: true,
+            showDate: true,
+            showProject: true,
+          }),
+          todayBlocks.length > 0
+            ? renderDailyTimelineSection("Hoje", todayIso, todayBlocks, {
+                showDate: false,
+                showProject: true,
+              })
+            : "",
+        ].join("");
+      }
     }
   } else if (state.view.kind === "upcoming") {
     headerLeftHtml = `<h1 class="view-title">Em breve</h1>`;
     bodyHtml = renderUpcomingContent();
+  } else if (state.view.kind === "calendar") {
+    const monthTitle = formatCalendarMonthTitle(
+      state.calendarYear,
+      state.calendarMonth
+    );
+    const nowDt = new Date();
+    const isViewingToday =
+      state.calendarYear === nowDt.getFullYear() &&
+      state.calendarMonth === nowDt.getMonth() &&
+      state.calendarSelectedDate === todayIso;
+    headerLeftHtml = `
+      <div class="cal-header-nav">
+        <h1 class="view-title cal-month-title">${escapeHtml(monthTitle)}</h1>
+        <div class="cal-nav-arrows">
+          <button type="button" class="cal-nav-btn" id="btn-cal-prev" title="Mês anterior (Shift+←)" aria-label="Mês anterior">‹</button>
+          <button type="button" class="cal-nav-btn" id="btn-cal-next" title="Próximo mês (Shift+→)" aria-label="Próximo mês">›</button>
+          <button type="button" class="cal-today-btn${isViewingToday ? " at-today" : ""}" id="btn-cal-today" title="Voltar para hoje (T)">Hoje</button>
+        </div>
+      </div>
+    `;
+    headerRightExtra = renderCalendarFilterSwitch();
+    bodyHtml = renderCalendarView();
   } else if (state.view.kind === "habits") {
     headerLeftHtml = `<h1 class="view-title">Hábitos</h1>`;
     headerRightExtra = `
@@ -3316,6 +4665,7 @@ function renderMainContent(): string {
       `;
 
     headerRightExtra = `
+      ${renderLayoutSwitch()}
       <button type="button" class="btn-secondary" id="btn-rename-project">Renomear</button>
       <button
         type="button"
@@ -3324,19 +4674,29 @@ function renderMainContent(): string {
       >${isConfirmingDel ? "Excluir?" : "Excluir"}</button>
     `;
 
-    const tasks = sortTasksForList(
-      getPendingTasks().filter((t) => t.project_id === project.id)
-    );
-    bodyHtml =
-      tasks.length === 0
-        ? `<div class="empty-state">Nenhuma tarefa pendente neste projeto.<br/>Adicione acima ou importe um plano longo direto para cá.</div>`
-        : `<div class="task-list" data-dnd-container="tasks">${tasks.map((t) => renderTaskItem(t, true, false, t.id)).join("")}</div>`;
+    if (state.layoutMode === "board") {
+      const projectTasks = state.store.tasks.filter(
+        (t) => t.project_id === project.id
+      );
+      bodyHtml = renderKanbanBoard(projectTasks, {
+        showDate: true,
+        showProject: false,
+      });
+    } else {
+      const tasks = sortTasksForList(
+        getPendingTasks().filter((t) => t.project_id === project.id)
+      );
+      bodyHtml =
+        tasks.length === 0
+          ? `<div class="empty-state">Nenhuma tarefa pendente neste projeto.<br/>Adicione acima ou importe um plano longo direto para cá.</div>`
+          : `<div class="task-list" data-dnd-container="tasks">${tasks.map((t) => renderTaskItem(t, true, false, t.id)).join("")}</div>`;
+    }
   }
 
   return `
     <main class="main-area">
       <div class="main-scroll">
-        <div class="main-column">
+        <div class="main-column${isBoardModeActive() ? " board-mode" : ""}${state.view.kind === "calendar" ? " calendar-mode" : ""}">
           <header class="view-header">
             <div class="view-header-left">
               ${
@@ -3361,7 +4721,7 @@ function renderMainContent(): string {
             </div>
           </header>
 
-          ${renderQuickAddBar()}
+          ${state.view.kind === "calendar" ? "" : renderQuickAddBar()}
           ${bodyHtml}
         </div>
       </div>
@@ -3372,17 +4732,52 @@ function renderMainContent(): string {
 function renderStatusBar(): string {
   const isLocal = state.config.provider === "local";
   const counts = getCounts();
+  const snap = pomodoro.getSnapshot();
+  const daijiro = resolveDaijiroStatus({
+    snap,
+    todayAllDone: isTodayAllDone(),
+    tempMood: daijiroTempMood,
+  });
+  lastRenderedDaijiroPose = daijiro.pose;
+  const avatarTitle =
+    snap.phase === "idle"
+      ? "Fazer carinho no Daijiro"
+      : snap.expanded
+        ? "Minimizar Modo Foco"
+        : "Abrir Modo Foco";
+
   return `
     <footer class="statusbar">
       <div class="statusbar-left">
-        <button type="button" class="status-engine-btn" id="btn-status-settings" title="Configurações do motor (Ctrl+,)">
+        <button
+          type="button"
+          class="daijiro-avatar-btn${daijiroHop ? " hop" : ""}"
+          id="btn-daijiro-avatar"
+          title="${escapeHtml(avatarTitle)}"
+          aria-label="${escapeHtml(avatarTitle)}"
+        >${renderDaijiroSpriteSvg(daijiro.pose)}</button>
+
+        <span class="daijiro-status-wrap">
+          <span class="daijiro-status-dot ${daijiro.dotKind}" data-daijiro-status-dot></span>
+          <span class="daijiro-status-text" data-daijiro-status-text>${escapeHtml(daijiro.text)}</span>
+        </span>
+
+        <button type="button" class="status-engine-btn status-engine-pill" id="btn-status-settings" title="Configurações do motor (Ctrl+,)">
           <span class="status-dot ${isLocal ? "local" : "ai"}"></span>
-          <span>${escapeHtml(providerStatusLabel(state.config.provider))}</span>
+          <span>${escapeHtml(providerShortLabel(state.config.provider))}</span>
         </button>
-        <span class="status-pill">${counts.totalPending} pendente${counts.totalPending === 1 ? "" : "s"}</span>
+
+        <button
+          type="button"
+          class="status-focus-pill"
+          id="btn-footer-free-focus"
+          title="Iniciar foco livre ou escolher item de hoje"
+          ${snap.phase !== "idle" ? "hidden" : ""}
+        >▶ Focar</button>
       </div>
 
       <div class="statusbar-right">
+        <span class="status-pill">${counts.totalPending} pendente${counts.totalPending === 1 ? "" : "s"}</span>
         <button type="button" class="status-engine-btn" id="btn-toggle-font" title="Alternar tipografia">
           ${state.fontFamily === "mono" ? "Mono" : "Sans"}
         </button>
@@ -4169,12 +5564,29 @@ function bindEvents(): void {
     .getElementById("btn-status-settings")
     ?.addEventListener("click", openSettingsModal);
 
+  document
+    .getElementById("btn-daijiro-avatar")
+    ?.addEventListener("click", () => {
+      const snap = pomodoro.getSnapshot();
+      if (snap.phase === "idle") {
+        if (!snap.muted) playPurr8Bit();
+        triggerDaijiroMood("happy", "Daijiro ronronou! (=^･ω･^=)", 2500, true);
+      } else if (snap.phase !== "configuring") {
+        pomodoro.setExpanded(!snap.expanded);
+      }
+    });
+
+  document
+    .getElementById("btn-footer-free-focus")
+    ?.addEventListener("click", openFreeFocusModal);
+
   document.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const nav = btn.dataset.nav as
         | "inbox"
         | "today"
         | "upcoming"
+        | "calendar"
         | "habits"
         | "completed"
         | undefined;
@@ -4184,9 +5596,167 @@ function bindEvents(): void {
       state.confirmDeleteProjectId = null;
       state.confirmDeleteHabitId = null;
       state.renamingProjectId = null;
+      state.boardAddingCol = null;
+      state.boardAddingText = "";
       render();
     });
   });
+
+  document.getElementById("btn-cal-prev")?.addEventListener("click", () => {
+    const next = shiftMonth(state.calendarYear, state.calendarMonth, -1);
+    state.calendarYear = next.year;
+    state.calendarMonth = next.month;
+    state.calendarSelectedDate = clampSelectedDateToMonth(
+      state.calendarSelectedDate,
+      next.year,
+      next.month
+    );
+    render();
+  });
+
+  document.getElementById("btn-cal-next")?.addEventListener("click", () => {
+    const next = shiftMonth(state.calendarYear, state.calendarMonth, 1);
+    state.calendarYear = next.year;
+    state.calendarMonth = next.month;
+    state.calendarSelectedDate = clampSelectedDateToMonth(
+      state.calendarSelectedDate,
+      next.year,
+      next.month
+    );
+    render();
+  });
+
+  document.getElementById("btn-cal-today")?.addEventListener("click", () => {
+    const now = new Date();
+    state.calendarYear = now.getFullYear();
+    state.calendarMonth = now.getMonth();
+    state.calendarSelectedDate = getTodayISO(now);
+    render();
+  });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-cal-filter]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const f = btn.dataset.calFilter as CalendarFilter | undefined;
+        if (!f || f === state.calendarFilter) return;
+        state.calendarFilter = f;
+        render();
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLElement>(".cal-cell[data-cal-date]")
+    .forEach((cell) => {
+      cell.addEventListener("click", () => {
+        const dateISO = cell.dataset.calDate;
+        if (!dateISO) return;
+        state.calendarSelectedDate = dateISO;
+        const dt = parseISODate(dateISO);
+        if (dt) {
+          state.calendarYear = dt.getFullYear();
+          state.calendarMonth = dt.getMonth();
+        }
+        render();
+      });
+      cell.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          cell.click();
+        }
+      });
+    });
+
+  document
+    .getElementById("input-cal-quick-add")
+    ?.addEventListener("input", (e) => {
+      state.calendarQuickInput = (e.target as HTMLInputElement).value;
+    });
+
+  document
+    .getElementById("form-cal-quick-add")
+    ?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void handleCalendarQuickAdd();
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-layout-mode]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.layoutMode as "list" | "board" | undefined;
+        if (!mode || mode === state.layoutMode) return;
+        state.layoutMode = mode;
+        state.boardAddingCol = null;
+        state.boardAddingText = "";
+        window.localStorage.setItem("daijiro_layout_mode", mode);
+        render();
+      });
+    });
+
+  document
+    .querySelector("[data-toggle-board-habits]")
+    ?.addEventListener("click", () => {
+      state.boardHabitsCollapsed = !state.boardHabitsCollapsed;
+      render();
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-kanban-add-open]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const col = btn.dataset.kanbanAddOpen as TaskStatus | undefined;
+        if (!col) return;
+        state.boardAddingCol = col;
+        state.boardAddingText = "";
+        render();
+        const inp = document.getElementById(
+          "input-kanban-add"
+        ) as HTMLInputElement | null;
+        inp?.focus();
+      });
+    });
+
+  document
+    .querySelector<HTMLInputElement>("[data-kanban-add-input]")
+    ?.addEventListener("input", (e) => {
+      state.boardAddingText = (e.target as HTMLInputElement).value;
+    });
+
+  document
+    .querySelector<HTMLInputElement>("[data-kanban-add-input]")
+    ?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        state.boardAddingCol = null;
+        state.boardAddingText = "";
+        render();
+      }
+    });
+
+  document
+    .querySelector<HTMLButtonElement>("[data-kanban-add-cancel]")
+    ?.addEventListener("click", () => {
+      state.boardAddingCol = null;
+      state.boardAddingText = "";
+      render();
+    });
+
+  document
+    .querySelector<HTMLFormElement>("[data-kanban-add-form]")
+    ?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const form = e.currentTarget as HTMLFormElement;
+      const col = form.dataset.kanbanAddForm as TaskStatus | undefined;
+      if (!col || !state.boardAddingText.trim()) return;
+      const text = state.boardAddingText;
+      state.boardAddingCol = null;
+      state.boardAddingText = "";
+      void (async () => {
+        const created = await createTaskFromRawText(text, col);
+        if (created) render();
+      })();
+    });
 
   // Habits & Pomodoro triggers
   document
@@ -4507,6 +6077,8 @@ function bindEvents(): void {
         state.view = { kind: "project", projectId };
         state.confirmDeleteProjectId = null;
         state.renamingProjectId = null;
+        state.boardAddingCol = null;
+        state.boardAddingText = "";
         render();
       });
     });
@@ -5184,6 +6756,11 @@ window.addEventListener("keydown", (e) => {
     }
     if (pomoSnap.phase === "configuring") {
       e.preventDefault();
+      if (pomoTargetPickerOpen) {
+        pomoTargetPickerOpen = false;
+        renderPomodoroOverlay();
+        return;
+      }
       pomodoro.cancel();
       return;
     }
@@ -5265,6 +6842,50 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (
+    state.view.kind === "calendar" &&
+    !state.importOpen &&
+    !state.settingsOpen &&
+    !state.habitModalOpen &&
+    pomoSnap.phase !== "configuring" &&
+    !pomoSnap.expanded &&
+    !pomoSnap.pendingSwitchTarget &&
+    !isTypingInField(e.target)
+  ) {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const dir = e.key === "ArrowLeft" ? -1 : 1;
+      if (e.shiftKey) {
+        const next = shiftMonth(state.calendarYear, state.calendarMonth, dir);
+        state.calendarYear = next.year;
+        state.calendarMonth = next.month;
+        state.calendarSelectedDate = clampSelectedDateToMonth(
+          state.calendarSelectedDate,
+          next.year,
+          next.month
+        );
+      } else {
+        const base = parseISODate(state.calendarSelectedDate) ?? new Date();
+        const nextDt = addDays(base, dir);
+        state.calendarSelectedDate = formatDateISO(nextDt);
+        state.calendarYear = nextDt.getFullYear();
+        state.calendarMonth = nextDt.getMonth();
+      }
+      render();
+      return;
+    }
+
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "t") {
+      e.preventDefault();
+      const now = new Date();
+      state.calendarYear = now.getFullYear();
+      state.calendarMonth = now.getMonth();
+      state.calendarSelectedDate = getTodayISO(now);
+      render();
+      return;
+    }
+  }
+
+  if (
     !e.ctrlKey &&
     !e.metaKey &&
     !e.altKey &&
@@ -5278,7 +6899,14 @@ window.addEventListener("keydown", (e) => {
     !isTypingInField(e.target)
   ) {
     e.preventDefault();
-    focusQuickInput();
+    if (state.view.kind === "calendar") {
+      const inp = document.getElementById(
+        "input-cal-quick-add"
+      ) as HTMLInputElement | null;
+      inp?.focus();
+    } else {
+      focusQuickInput();
+    }
   }
 });
 
@@ -5308,6 +6936,16 @@ async function bootstrap(): Promise<void> {
       showToast(reason, "info");
     },
   });
+  initKanbanDrag({
+    onMoveCard: (taskId, fromStatus, toStatus, orderedTargetIds) => {
+      void handleMoveKanbanCard(taskId, fromStatus, toStatus, orderedTargetIds);
+    },
+  });
+  initCalendarDrag({
+    onReschedule: (taskId, targetDateISO) => {
+      void handleRescheduleTask(taskId, targetDateISO);
+    },
+  });
   render();
   try {
     const [config, store] = await Promise.all([loadConfig(), getStore()]);
@@ -5322,6 +6960,7 @@ async function bootstrap(): Promise<void> {
     showToast(`Falha ao carregar dados locais: ${formatError(err)}`, "error");
   }
   render();
+  updateTopPomodoroLine(pomodoro.getSnapshot());
   focusQuickInput();
   checkHabitReminders();
   window.setInterval(checkHabitReminders, 30_000);

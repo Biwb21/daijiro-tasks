@@ -10,20 +10,30 @@ import {
   jsDateToHabitDow,
 } from "./habitCatalog.ts";
 import { computeShiftOffsets, computeTargetIndex } from "./dragMath.ts";
+import { renderDaijiroSpriteSvg, type DaijiroPose } from "./daijiroSprite.ts";
 import {
   computeHabitFocusMinutes,
   createPomodoroController,
   detectDurationMinutesFromTitle,
   formatClockMMSS,
+  resolveDaijiroStatus,
 } from "./pomodoroTimer.ts";
 import {
   canMoveBlock,
   getBlockTime,
+  getTaskStatus,
   isChronologicallyValid,
   makeHabitBlock,
   makeTaskBlock,
   normalizeDailyOrder,
 } from "./timelineOrder.ts";
+import {
+  buildMonthGrid,
+  clampSelectedDateToMonth,
+  formatCalendarMonthTitle,
+  getDateRelationBadge,
+  shiftMonth,
+} from "./calendarUtils.ts";
 import type { Habit, Task } from "./types.ts";
 
 // Data de referência fixa: Domingo, 6 de dezembro de 2026 às 10:00
@@ -486,5 +496,118 @@ describe("pomodoroTimer (Timestamps reais, detecção de duração e cálculo de
     assert.deepEqual(completedCalls, [1, 1]);
     assert.equal(ctrl.getSnapshot().phase, "completed");
     assert.equal(ctrl.getSnapshot().lastSavedMinutes, 1);
+  });
+});
+
+describe("Daijiro Companion & Foco livre (Sprites 32x32 e status vivo)", () => {
+  it("renderiza todas as 5 poses pixel-art com viewBox 32x32", () => {
+    const poses: DaijiroPose[] = ["sleeping", "focused", "paused", "break", "happy"];
+    for (const pose of poses) {
+      const svg = renderDaijiroSpriteSvg(pose);
+      assert.ok(svg.includes('viewBox="0 0 32 32"'));
+      assert.ok(svg.includes('shape-rendering="crispEdges"'));
+      assert.ok(svg.includes(`daijiro-pose-${pose}`));
+    }
+  });
+
+  it("resolve status vivo e ciclo de Foco livre corretamente", () => {
+    let fakeNow = 5_000_000;
+    const ctrl = createPomodoroController({ nowFn: () => fakeNow });
+
+    // 1. Ocioso padrão
+    let st = resolveDaijiroStatus({
+      snap: ctrl.getSnapshot(),
+      todayAllDone: false,
+      tempMood: null,
+    });
+    assert.equal(st.pose, "sleeping");
+    assert.equal(st.text, "Daijiro cochilando... zzz");
+
+    // 2. Tudo feito hoje
+    st = resolveDaijiroStatus({
+      snap: ctrl.getSnapshot(),
+      todayAllDone: true,
+      tempMood: null,
+    });
+    assert.equal(st.pose, "happy");
+    assert.equal(st.text, "Tudo feito por hoje! Daijiro aprova.");
+
+    // 3. Carinho temporário
+    st = resolveDaijiroStatus({
+      snap: ctrl.getSnapshot(),
+      todayAllDone: false,
+      tempMood: { pose: "happy", text: "Daijiro ronronou! (=^･ω･^=)" },
+    });
+    assert.equal(st.pose, "happy");
+    assert.equal(st.text, "Daijiro ronronou! (=^･ω･^=)");
+
+    // 4. Foco livre ativo, pausado, concluído e pausa
+    ctrl.openConfigure({ kind: "free", id: "free", title: "Foco livre", color: "#e2dfd5" }, 1);
+    ctrl.startFocus();
+    st = resolveDaijiroStatus({ snap: ctrl.getSnapshot(), todayAllDone: false, tempMood: null });
+    assert.equal(st.pose, "focused");
+    assert.equal(st.text, "Focando em Foco livre · 01:00");
+
+    ctrl.pause();
+    st = resolveDaijiroStatus({ snap: ctrl.getSnapshot(), todayAllDone: false, tempMood: null });
+    assert.equal(st.pose, "paused");
+    assert.equal(st.text, "Pausado · Foco livre · 01:00");
+
+    ctrl.resume();
+    fakeNow += 60_000;
+    ctrl.tick();
+    assert.equal(ctrl.getSnapshot().phase, "completed");
+    st = resolveDaijiroStatus({ snap: ctrl.getSnapshot(), todayAllDone: false, tempMood: null });
+    assert.equal(st.pose, "happy");
+    assert.equal(st.text, "Ciclo concluído! Daijiro aprova.");
+
+    ctrl.startBreak();
+    st = resolveDaijiroStatus({ snap: ctrl.getSnapshot(), todayAllDone: false, tempMood: null });
+    assert.equal(st.pose, "break");
+    assert.equal(st.text, "Pausa merecida · 05:00");
+  });
+});
+
+describe("Kanban status normalization (Etapa 2)", () => {
+  it("normaliza status de tarefas antigas e em andamento", () => {
+    assert.equal(getTaskStatus({ completed: false }), "todo");
+    assert.equal(getTaskStatus({ completed: false, status: "todo" }), "todo");
+    assert.equal(getTaskStatus({ completed: false, status: "doing" }), "doing");
+    assert.equal(getTaskStatus({ completed: true }), "done");
+    assert.equal(getTaskStatus({ completed: true, status: "doing" }), "done");
+    assert.equal(getTaskStatus({ completed: true, status: "done" }), "done");
+  });
+});
+
+describe("calendarUtils (Etapa 3 - Grade Mensal)", () => {
+  it("constrói grade começando na segunda-feira com vizinhos e marcação de hoje", () => {
+    // Dezembro de 2026 começa na terça-feira (dia 1 = Terça -> 1 dia vizinho Seg 30/11)
+    const cells = buildMonthGrid(2026, 11, "2026-12-06");
+    assert.equal(cells.length, 35);
+    assert.equal(cells[0].dateISO, "2026-11-30");
+    assert.equal(cells[0].inCurrentMonth, false);
+    assert.equal(cells[1].dateISO, "2026-12-01");
+    assert.equal(cells[1].inCurrentMonth, true);
+    const todayCell = cells.find((c) => c.dateISO === "2026-12-06");
+    assert.equal(todayCell?.isToday, true);
+  });
+
+  it("navega meses e ajusta dia selecionado ao último dia do mês alvo", () => {
+    const jan = shiftMonth(2026, 0, 1); // Fev 2026
+    assert.deepEqual(jan, { year: 2026, month: 1 });
+    assert.equal(clampSelectedDateToMonth("2026-01-31", jan.year, jan.month), "2026-02-28");
+    assert.equal(formatCalendarMonthTitle(2026, 11), "dezembro 2026");
+    assert.deepEqual(getDateRelationBadge("2026-12-05", "2026-12-06"), {
+      label: "Atrasado",
+      kind: "past",
+    });
+    assert.deepEqual(getDateRelationBadge("2026-12-06", "2026-12-06"), {
+      label: "Hoje",
+      kind: "today",
+    });
+    assert.deepEqual(getDateRelationBadge("2026-12-08", "2026-12-06"), {
+      label: "Em breve",
+      kind: "future",
+    });
   });
 });

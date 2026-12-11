@@ -1,3 +1,5 @@
+import type { DaijiroPose } from "./daijiroSprite.ts";
+
 export type PomodoroPhase =
   | "idle"
   | "configuring"
@@ -23,6 +25,12 @@ export type PomodoroTarget =
       title: string;
       color: string;
       focusedBefore: number;
+    }
+  | {
+      kind: "free";
+      id: "free";
+      title: string;
+      color: string;
     };
 
 export interface PendingSwitchRequest {
@@ -238,7 +246,7 @@ export function createPomodoroController(
     if (target && savedMins > 0) {
       if (target.kind === "habit") {
         target.loggedBefore = Math.round((target.loggedBefore + savedMins) * 100) / 100;
-      } else {
+      } else if (target.kind === "task") {
         target.focusedBefore += savedMins;
       }
     }
@@ -304,7 +312,7 @@ export function createPomodoroController(
             if (target.kind === "habit") {
               target.loggedBefore =
                 Math.round((target.loggedBefore + mins) * 100) / 100;
-            } else {
+            } else if (target.kind === "task") {
               target.focusedBefore += mins;
             }
           }
@@ -536,5 +544,119 @@ export function playChime8Bit(kind: "focus" | "break"): void {
     }, 900);
   } catch {
     // Silencioso caso Web Audio esteja indisponível
+  }
+}
+
+/**
+ * Som 8-bit bem sutil ao fazer carinho no Daijiro.
+ */
+export function playPurr8Bit(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    const notes = [587.33, 783.99];
+    const startBase = ctx.currentTime + 0.01;
+
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const noteStart = startBase + idx * 0.09;
+      const noteEnd = noteStart + 0.11;
+
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, noteStart);
+
+      gain.gain.setValueAtTime(0.0001, noteStart);
+      gain.gain.linearRampToValueAtTime(0.045, noteStart + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteEnd);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+
+      osc.start(noteStart);
+      osc.stop(noteEnd + 0.02);
+    });
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 500);
+  } catch {
+    // Silencioso caso Web Audio esteja indisponível
+  }
+}
+
+export interface DaijiroStatusView {
+  pose: DaijiroPose;
+  text: string;
+  dotKind: "idle" | "focus" | "paused" | "break" | "happy";
+}
+
+export function resolveDaijiroStatus(params: {
+  snap: PomodoroSnapshot;
+  todayAllDone: boolean;
+  tempMood: { pose: DaijiroPose; text: string } | null;
+}): DaijiroStatusView {
+  const { snap, todayAllDone, tempMood } = params;
+  const clock = formatClockMMSS(snap.remainingSeconds);
+  const title = snap.target?.title ?? "Foco livre";
+
+  if (
+    tempMood &&
+    snap.phase !== "running" &&
+    snap.phase !== "break_running"
+  ) {
+    return {
+      pose: tempMood.pose,
+      text: tempMood.text,
+      dotKind: "happy",
+    };
+  }
+
+  switch (snap.phase) {
+    case "running":
+      return {
+        pose: "focused",
+        text: `Focando em ${title} · ${clock}`,
+        dotKind: "focus",
+      };
+    case "paused":
+      return {
+        pose: "paused",
+        text: `Pausado · ${title} · ${clock}`,
+        dotKind: "paused",
+      };
+    case "break_running":
+    case "break_paused":
+      return {
+        pose: "break",
+        text: `Pausa merecida · ${clock}`,
+        dotKind: "break",
+      };
+    case "completed":
+      return {
+        pose: "happy",
+        text: "Ciclo concluído! Daijiro aprova.",
+        dotKind: "happy",
+      };
+    case "idle":
+    case "configuring":
+    default:
+      if (todayAllDone) {
+        return {
+          pose: "happy",
+          text: "Tudo feito por hoje! Daijiro aprova.",
+          dotKind: "happy",
+        };
+      }
+      return {
+        pose: "sleeping",
+        text: "Daijiro cochilando... zzz",
+        dotKind: "idle",
+      };
   }
 }

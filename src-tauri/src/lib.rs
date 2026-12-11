@@ -29,6 +29,8 @@ pub fn run() {
             commands::reorder_daily_items,
             commands::reorder_tasks,
             commands::reorder_habits,
+            commands::move_task_status,
+            commands::reschedule_task,
             commands::add_task_focus_minutes,
             commands::parse_long_text,
         ])

@@ -23,6 +23,8 @@ export interface Subtask {
   completed: boolean;
 }
 
+export type TaskStatus = "todo" | "doing" | "done";
+
 export interface Task {
   id: string;
   title: string;
@@ -33,6 +35,7 @@ export interface Task {
   priority: Priority;
   recurrence: RecurrenceRule | null;
   completed: boolean;
+  status?: TaskStatus;
   completed_at: string | null;
   subtasks: Subtask[];
   sort_order?: number;
@@ -101,6 +104,7 @@ export interface CreateTaskInput {
   project_id?: string | null;
   priority?: Priority;
   recurrence?: RecurrenceRule | null;
+  status?: TaskStatus;
   subtasks?: string[];
 }
 

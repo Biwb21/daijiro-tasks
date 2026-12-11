@@ -58,8 +58,10 @@ pub fn load_store(app: &AppHandle) -> Result<Store, AppError> {
     }
     let raw = fs::read_to_string(&path)
         .map_err(|e| AppError::Storage(format!("Falha ao ler store.json: {e}")))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| AppError::Storage(format!("store.json está corrompido: {e}")))
+    let mut store: Store = serde_json::from_str(&raw)
+        .map_err(|e| AppError::Storage(format!("store.json está corrompido: {e}")))?;
+    store.normalize_statuses();
+    Ok(store)
 }
 
 pub fn save_store(app: &AppHandle, store: &Store) -> Result<(), AppError> {

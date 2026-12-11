@@ -28,6 +28,8 @@ pub struct Task {
     #[serde(default)]
     pub completed: bool,
     #[serde(default)]
+    pub status: String,
+    #[serde(default)]
     pub completed_at: Option<String>,
     #[serde(default)]
     pub subtasks: Vec<Subtask>,
@@ -83,6 +85,25 @@ pub struct Store {
     pub daily_order: HashMap<String, Vec<String>>,
 }
 
+pub fn normalize_task_status(raw: &str, completed: bool) -> String {
+    if completed {
+        "done".to_string()
+    } else {
+        match raw.trim() {
+            "doing" => "doing".to_string(),
+            _ => "todo".to_string(),
+        }
+    }
+}
+
+impl Store {
+    pub fn normalize_statuses(&mut self) {
+        for task in &mut self.tasks {
+            task.status = normalize_task_status(&task.status, task.completed);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateHabitInput {
     pub name: String,
@@ -117,6 +138,8 @@ pub struct CreateTaskInput {
     pub priority: u8,
     #[serde(default)]
     pub recurrence: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     #[serde(default)]
     pub subtasks: Vec<String>,
 }
