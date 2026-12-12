@@ -181,6 +181,8 @@ fn process_due_reminders(app: &AppHandle, notified_keys: &mut HashSet<String>) {
             send_native_notification(&title, &body);
             if config.sound_enabled {
                 crate::audio::play("reminder");
+            } else {
+                eprintln!("[daijiro-audio] Lembrete de hábito silenciado (sound_enabled = false).");
             }
             let _ = app.emit(
                 "reminder-triggered",
@@ -243,6 +245,8 @@ fn process_due_reminders(app: &AppHandle, notified_keys: &mut HashSet<String>) {
             send_native_notification(&title, &body);
             if config.sound_enabled {
                 crate::audio::play("reminder");
+            } else {
+                eprintln!("[daijiro-audio] Lembrete de tarefa silenciado (sound_enabled = false).");
             }
             let _ = app.emit(
                 "reminder-triggered",

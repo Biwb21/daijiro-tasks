@@ -220,6 +220,7 @@ interface AppState {
   draftAutostartEnabled: boolean;
   trayAvailable: boolean;
   testingNotification: boolean;
+  testingSound: boolean;
   showApiKey: boolean;
   isTesting: boolean;
   isSavingConfig: boolean;
@@ -341,6 +342,7 @@ const state: AppState = {
   draftAutostartEnabled: false,
   trayAvailable: true,
   testingNotification: false,
+  testingSound: false,
   showApiKey: false,
   isTesting: false,
   isSavingConfig: false,
@@ -751,7 +753,8 @@ let configLoaded = false;
 
 function playAppSound(kind: SoundKind): void {
   if (pomodoro.getSnapshot().muted) return;
-  void playSoundNative(kind).catch(() => {
+  void playSoundNative(kind).catch((err) => {
+    console.error("[audio]", err);
     playWebAudioFallback(kind);
   });
 }
@@ -2613,9 +2616,9 @@ async function handleSaveSettings(): Promise<void> {
   state.isSavingConfig = true;
   render();
   try {
-    state.draftConfig.sound_enabled = !pomodoro.getSnapshot().muted;
     await saveConfig(state.draftConfig);
     state.config = structuredClone(state.draftConfig);
+    pomodoro.setMuted(state.config.sound_enabled === false);
 
     if (state.draftAutostartEnabled !== state.autostartEnabled) {
       const nextAuto = await setAutostartEnabled(state.draftAutostartEnabled);
@@ -2645,6 +2648,27 @@ async function handleTestSystemNotification(): Promise<void> {
     showToast(`Falha ao enviar notificação: ${formatError(err)}`, "error");
   } finally {
     state.testingNotification = false;
+    render();
+  }
+}
+
+async function handleTestSound(): Promise<void> {
+  if (state.testingSound) return;
+  state.testingSound = true;
+  render();
+  try {
+    await playSoundNative("focus_complete");
+    showToast(
+      pomodoro.getSnapshot().muted
+        ? "Som nativo reproduzido (app está silenciado para eventos automáticos)."
+        : "Som 8-bit nativo reproduzido.",
+      "info"
+    );
+  } catch (err) {
+    console.error("[audio]", err);
+    showToast(`Falha ao tocar som: ${formatError(err)}`, "error");
+  } finally {
+    state.testingSound = false;
     render();
   }
 }
@@ -5232,14 +5256,24 @@ function renderSettingsModal(): string {
           <section class="settings-section">
             <div class="settings-section-head">
               <span class="settings-section-title">Notificações e Sistema</span>
-              <button
-                type="button"
-                class="btn-secondary btn-xs"
-                id="btn-test-notification"
-                ${state.testingNotification ? "disabled" : ""}
-              >
-                ${state.testingNotification ? "Enviando..." : "Testar notificação"}
-              </button>
+              <div class="settings-head-actions">
+                <button
+                  type="button"
+                  class="btn-secondary btn-xs"
+                  id="btn-test-sound"
+                  ${state.testingSound ? "disabled" : ""}
+                >
+                  ${state.testingSound ? "Tocando..." : "Testar som"}
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-xs"
+                  id="btn-test-notification"
+                  ${state.testingNotification ? "disabled" : ""}
+                >
+                  ${state.testingNotification ? "Enviando..." : "Testar notificação"}
+                </button>
+              </div>
             </div>
 
             <div class="settings-group-card">
@@ -5288,6 +5322,11 @@ function renderSettingsModal(): string {
             </div>
 
             <div class="settings-group-card">
+              ${renderSettingsToggleRow(
+                "sound_enabled",
+                "Efeitos sonoros 8-bit",
+                d.sound_enabled !== false
+              )}
               ${renderSettingsToggleRow(
                 "minimize_to_tray",
                 "Manter na bandeja ao fechar a janela",
@@ -6887,6 +6926,12 @@ function bindEvents(): void {
     });
 
     document
+      .getElementById("btn-test-sound")
+      ?.addEventListener("click", () => {
+        void handleTestSound();
+      });
+
+    document
       .getElementById("btn-test-notification")
       ?.addEventListener("click", () => {
         void handleTestSystemNotification();
@@ -6900,6 +6945,8 @@ function bindEvents(): void {
           if (!key) return;
           if (key === "autostart") {
             state.draftAutostartEnabled = chk.checked;
+          } else if (key === "sound_enabled") {
+            state.draftConfig.sound_enabled = chk.checked;
           } else if (key === "notifications_enabled") {
             state.draftConfig.notifications_enabled = chk.checked;
           } else if (key === "notify_habits") {
@@ -7171,7 +7218,7 @@ async function bootstrap(): Promise<void> {
       ...config,
     };
     configLoaded = true;
-    pomodoro.setMuted(!state.config.sound_enabled);
+    pomodoro.setMuted(state.config.sound_enabled === false);
     state.autostartEnabled = autostart;
     state.trayAvailable = trayOk;
     state.store = {
