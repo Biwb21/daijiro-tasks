@@ -3,6 +3,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, WindowEvent};
 
 mod audio;
+mod blue_pages;
 mod commands;
 mod error;
 mod llm;
@@ -121,6 +122,7 @@ pub fn run() {
             }
 
             notifications::spawn_reminder_scheduler(app.handle().clone());
+            blue_pages::spawn_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -168,6 +170,9 @@ pub fn run() {
             commands::update_habit,
             commands::delete_habit,
             commands::log_habit,
+            commands::create_reading_goal,
+            commands::update_reading_goal,
+            commands::delete_reading_goal,
             commands::reorder_daily_items,
             commands::reorder_tasks,
             commands::reorder_habits,
@@ -176,6 +181,8 @@ pub fn run() {
             commands::add_task_focus_minutes,
             commands::parse_long_text,
             audio::play_sound,
+            blue_pages::get_reading_progress,
+            blue_pages::open_in_blue_pages,
             notifications::send_system_notification,
             notifications::test_system_notification,
         ])

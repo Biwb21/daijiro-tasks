@@ -13,11 +13,13 @@ import {
   deleteProject,
   deleteTask,
   getAutostartEnabled,
+  getReadingProgress,
   getStore,
   isTrayAvailable,
   loadConfig,
   logHabit,
   moveTaskStatus,
+  openInBluePages,
   parseLongText,
   playSoundNative,
   reorderDailyItems,
@@ -99,11 +101,21 @@ import {
   type PomodoroSnapshot,
 } from "./pomodoroTimer";
 import { renderDaijiroSpriteSvg, type DaijiroPose } from "./daijiroSprite";
+import {
+  bookBasename,
+  computeHabitReadingStatus,
+  computeTaskReadingStatus,
+  EMPTY_BLUE_PAGES_SYNC,
+  getBookProgressForPath,
+  listDetectedBooks,
+} from "./bluePagesSync";
 import type {
   AppConfig,
+  BluePagesSync,
   CreateHabitInput,
   CreateTaskInput,
   Habit,
+  HabitBookSyncMode,
   HabitFrequencyMode,
   HabitMeasureType,
   ImportMode,
@@ -113,6 +125,7 @@ import type {
   RecurrenceRule,
   Store,
   Task,
+  TaskBookGoalType,
   TaskStatus,
 } from "./types";
 
@@ -124,6 +137,17 @@ type ActiveView =
   | { kind: "habits" }
   | { kind: "completed" }
   | { kind: "project"; projectId: string };
+
+interface QuickReadingDraftState {
+  enabled: boolean;
+  book_path: string;
+  manualPathMode: boolean;
+  goal_type: TaskBookGoalType;
+  pages_target: string;
+  deadline: string;
+  recurrence_mode: "none" | "daily" | "custom";
+  days_of_week: number[];
+}
 
 interface HabitDraftState {
   editingId: string | null;
@@ -137,6 +161,8 @@ interface HabitDraftState {
   target: string;
   unit: string;
   reminder_time: string;
+  book_sync_mode: "" | HabitBookSyncMode;
+  book_path: string;
   showMoreIcons: boolean;
   saving: boolean;
   error: string | null;
@@ -198,6 +224,9 @@ interface AppState {
   habitDraft: HabitDraftState;
   activeReminderHabitId: string | null;
 
+  // Quick Add Reading (Blue Pages) state
+  quickReading: QuickReadingDraftState;
+
   // 2-step Long Text Import Modal state
   importOpen: boolean;
   importStep: 1 | 2;
@@ -229,6 +258,9 @@ interface AppState {
   // Custom dropdown state
   openDropdownId: string | null;
 
+  // Blue Pages reading sync
+  readingSync: BluePagesSync;
+
   toast: { message: string; kind: "info" | "success" | "error" } | null;
 }
 
@@ -250,6 +282,7 @@ const DEFAULT_CONFIG: AppConfig = {
   minimize_to_tray: true,
   start_minimized: false,
   sound_enabled: true,
+  blue_pages_binary: null,
 };
 
 function loadSavedFontSize(): number {
@@ -283,9 +316,26 @@ function createDefaultHabitDraft(): HabitDraftState {
     target: "3",
     unit: "km",
     reminder_time: "",
+    book_sync_mode: "",
+    book_path: "",
     showMoreIcons: false,
     saving: false,
     error: null,
+  };
+}
+
+function createDefaultQuickReading(): QuickReadingDraftState {
+  const detected =
+    typeof state !== "undefined" ? listDetectedBooks(state.readingSync) : [];
+  return {
+    enabled: false,
+    book_path: detected[0]?.path ?? "",
+    manualPathMode: detected.length === 0,
+    goal_type: "pages",
+    pages_target: "15",
+    deadline: formatDateISO(addDays(new Date(), 14)),
+    recurrence_mode: "none",
+    days_of_week: [0, 1, 2, 3, 4, 5, 6],
   };
 }
 
@@ -322,6 +372,17 @@ const state: AppState = {
   habitDraft: createDefaultHabitDraft(),
   activeReminderHabitId: null,
 
+  quickReading: {
+    enabled: false,
+    book_path: "",
+    manualPathMode: true,
+    goal_type: "pages",
+    pages_target: "15",
+    deadline: formatDateISO(addDays(new Date(), 14)),
+    recurrence_mode: "none",
+    days_of_week: [0, 1, 2, 3, 4, 5, 6],
+  },
+
   importOpen: false,
   importStep: 1,
   importText: "",
@@ -349,6 +410,8 @@ const state: AppState = {
   testResult: null,
 
   openDropdownId: null,
+
+  readingSync: structuredClone(EMPTY_BLUE_PAGES_SYNC),
 
   toast: null,
 };
@@ -724,6 +787,10 @@ async function persistPomodoroFocusMinutes(
   }
 
   if (target.kind === "habit") {
+    if (target.isReadingHabit) {
+      showToast(`+${savedMinutes} min de leitura focada em "${target.title}".`, "success");
+      return;
+    }
     const habit = state.store.habits.find((h) => h.id === target.id);
     if (!habit) return;
     const prevVal = getHabitValue(habit, target.dateISO);
@@ -804,7 +871,16 @@ function openHabitFocus(habitId: string, dateISO: string): void {
   if (!habit) return;
   const logged = getHabitValue(habit, dateISO);
   const goal = getHabitGoal(habit);
-  const suggested = computeHabitFocusMinutes(goal, logged);
+  const isReadingHabit =
+    Boolean(habit.book_sync_mode) && habit.measure_type !== "duration";
+  const suggested = isReadingHabit ? 25 : computeHabitFocusMinutes(goal, logged);
+  let bookPath: string | null = null;
+  if (habit.book_sync_mode === "book" && habit.book_path) {
+    bookPath = habit.book_path;
+  } else if (habit.book_sync_mode === "any") {
+    const detected = listDetectedBooks(state.readingSync);
+    bookPath = detected[0]?.path ?? null;
+  }
   editingCustomFocus = false;
   editingCustomBreak = false;
   pomoConfigAllowPicker = false;
@@ -816,8 +892,10 @@ function openHabitFocus(habitId: string, dateISO: string): void {
       title: habit.name,
       color: habit.color,
       dateISO,
-      targetMinutes: goal,
+      targetMinutes: isReadingHabit ? 25 : goal,
       loggedBefore: logged,
+      isReadingHabit,
+      bookPath,
     },
     suggested
   );
@@ -866,6 +944,14 @@ function renderPomodoroTargetMeta(snap: PomodoroSnapshot): string {
   if (t.kind === "free") return "Foco livre";
   if (t.kind === "habit") {
     const liveHabit = state.store.habits.find((h) => h.id === t.id);
+    if (t.isReadingHabit && liveHabit) {
+      const rst = computeHabitReadingStatus(liveHabit, state.readingSync, t.dateISO);
+      if (rst) {
+        return rst.totalProgressLabel
+          ? `${rst.pagesReadToday} / ${rst.todayTarget} págs hoje · ${rst.totalProgressLabel}`
+          : `${rst.pagesReadToday} / ${rst.todayTarget} págs hoje`;
+      }
+    }
     const logged = liveHabit ? getHabitValue(liveHabit, t.dateISO) : t.loggedBefore;
     return `${formatHabitNumber(logged)} / ${formatHabitNumber(t.targetMinutes)} min`;
   }
@@ -892,6 +978,21 @@ function renderPomodoroCompletedSummary(snap: PomodoroSnapshot): {
 
   if (t.kind === "habit") {
     const liveHabit = state.store.habits.find((h) => h.id === t.id);
+    if (t.isReadingHabit) {
+      const headline = `+${snap.lastSavedMinutes} min de leitura concluídos em ${t.title}`;
+      const actionsHtml = `
+        <button type="button" class="btn-secondary" data-pomo-start-break>
+          Iniciar pausa (${snap.breakDurationMin}m)
+        </button>
+        <button type="button" class="btn-primary" data-pomo-next-block="${snap.focusDurationMin}">
+          Novo bloco (${snap.focusDurationMin}m)
+        </button>
+        <button type="button" class="btn-secondary" data-pomo-close>
+          Fechar
+        </button>
+      `;
+      return { headline, actionsHtml };
+    }
     const logged = liveHabit ? getHabitValue(liveHabit, t.dateISO) : t.loggedBefore;
     const reachedGoal = logged >= t.targetMinutes - 1e-9;
     const headline = reachedGoal
@@ -1097,22 +1198,37 @@ function renderPomodoroOverlay(): void {
     const t = snap.target;
     const eyebrow =
       t.kind === "habit"
-        ? "HÁBITO · FOCO"
+        ? t.isReadingHabit
+          ? "LEITURA · HÁBITO"
+          : "HÁBITO · FOCO"
         : t.kind === "free"
           ? "FOCO LIVRE"
           : "TAREFA · FOCO";
 
     let habitSubHtml = "";
     if (t.kind === "habit") {
-      const remaining = Math.max(
-        0,
-        Math.ceil((t.targetMinutes - t.loggedBefore) * 100) / 100
-      );
-      const subText =
-        remaining > 0
-          ? `Faltam ${formatHabitNumber(remaining)} min para a meta de hoje`
-          : `Meta de hoje já atingida (${formatHabitNumber(t.loggedBefore)} / ${formatHabitNumber(t.targetMinutes)} min)`;
-      habitSubHtml = `<p class="pomo-config-sub">${escapeHtml(subText)}</p>`;
+      if (t.isReadingHabit) {
+        const liveHabit = state.store.habits.find((h) => h.id === t.id);
+        const rst = liveHabit
+          ? computeHabitReadingStatus(liveHabit, state.readingSync, t.dateISO)
+          : null;
+        if (rst) {
+          const subText = rst.totalProgressLabel
+            ? `${rst.pagesReadToday} / ${rst.todayTarget} págs hoje · ${rst.totalProgressLabel}`
+            : `${rst.pagesReadToday} / ${rst.todayTarget} págs hoje`;
+          habitSubHtml = `<p class="pomo-config-sub">${escapeHtml(subText)}</p>`;
+        }
+      } else {
+        const remaining = Math.max(
+          0,
+          Math.ceil((t.targetMinutes - t.loggedBefore) * 100) / 100
+        );
+        const subText =
+          remaining > 0
+            ? `Faltam ${formatHabitNumber(remaining)} min para a meta de hoje`
+            : `Meta de hoje já atingida (${formatHabitNumber(t.loggedBefore)} / ${formatHabitNumber(t.targetMinutes)} min)`;
+        habitSubHtml = `<p class="pomo-config-sub">${escapeHtml(subText)}</p>`;
+      }
     }
 
     let pickerHtml = "";
@@ -1120,7 +1236,9 @@ function renderPomodoroOverlay(): void {
       const now = new Date();
       const todayIso = getTodayISO(now);
       const todayDurationHabits = sortHabitsByOrder(state.store.habits ?? []).filter(
-        (h) => h.measure_type === "duration" && isHabitScheduledOn(h, now)
+        (h) =>
+          (h.measure_type === "duration" || Boolean(h.book_sync_mode)) &&
+          isHabitScheduledOn(h, now)
       );
       const todayTasks = sortTasksChronologically(
         getPendingTasks().filter((tk) => tk.due_date === todayIso)
@@ -1620,9 +1738,30 @@ function bindPomodoroEvents(scope: HTMLElement): void {
       const targetSnap = pomodoro.getSnapshot().target;
       if (targetSnap?.kind === "task") {
         const task = state.store.tasks.find((t) => t.id === targetSnap.id);
-        if (task && getTaskStatus(task) === "todo") {
-          void handleAutoMoveTaskToDoing(task.id);
+        if (task) {
+          if (getTaskStatus(task) === "todo") {
+            void handleAutoMoveTaskToDoing(task.id);
+          }
+          if (task.book_path) {
+            const book = getBookProgressForPath(state.readingSync, task.book_path);
+            void openInBluePages(
+              task.book_path,
+              book && book.current_page > 0 ? book.current_page : null,
+              state.config.blue_pages_binary ?? null
+            ).catch((err) => {
+              showToast(formatError(err), "error");
+            });
+          }
         }
+      } else if (targetSnap?.kind === "habit" && targetSnap.bookPath) {
+        const book = getBookProgressForPath(state.readingSync, targetSnap.bookPath);
+        void openInBluePages(
+          targetSnap.bookPath,
+          book && book.current_page > 0 ? book.current_page : null,
+          state.config.blue_pages_binary ?? null
+        ).catch((err) => {
+          showToast(formatError(err), "error");
+        });
       }
       pomodoro.startFocus();
     });
@@ -1857,6 +1996,8 @@ function openEditHabitModal(habit: Habit): void {
         : defaultTarget,
     unit: habit.unit ?? (habit.measure_type === "duration" ? "min" : ""),
     reminder_time: habit.reminder_time ?? "",
+    book_sync_mode: habit.book_sync_mode ?? "",
+    book_path: habit.book_path ?? "",
     showMoreIcons: isExtraIcon,
     saving: false,
     error: null,
@@ -1943,9 +2084,16 @@ function closeSettingsModal(): void {
 
 async function createTaskFromRawText(
   rawText: string,
-  forcedStatus?: TaskStatus
+  forcedStatus?: TaskStatus,
+  useQuickReading = false
 ): Promise<Task | null> {
-  const raw = rawText.trim();
+  const qr = useQuickReading && state.quickReading.enabled ? state.quickReading : null;
+  let raw = rawText.trim();
+  if (!raw && qr && qr.book_path.trim()) {
+    const book = getBookProgressForPath(state.readingSync, qr.book_path);
+    const label = book?.title?.trim() || bookBasename(qr.book_path);
+    raw = `Ler ${label}`;
+  }
   if (!raw) return null;
 
   const parsed = parseQuickTask(raw);
@@ -1970,11 +2118,59 @@ async function createTaskFromRawText(
   }
 
   let dueDate = parsed.due_date;
-  if (!dueDate && state.view.kind === "today") {
+  if (!dueDate && (state.view.kind === "today" || qr)) {
     dueDate = getTodayISO();
   }
 
-  return createTaskWithOverrides(raw, parsed, dueDate, projectId, forcedStatus);
+  let readingOverrides: Partial<CreateTaskInput> | undefined;
+  if (qr && qr.book_path.trim()) {
+    const parsedPages = Number.parseInt(qr.pages_target, 10);
+    const pagesTarget =
+      qr.goal_type === "pages"
+        ? Number.isFinite(parsedPages) && parsedPages >= 1
+          ? parsedPages
+          : 15
+        : null;
+    const deadlineVal =
+      qr.goal_type === "deadline" && /^\d{4}-\d{2}-\d{2}$/.test(qr.deadline)
+        ? qr.deadline
+        : null;
+    let recurrence = parsed.recurrence;
+    let bookDays: number[] = [];
+    if (qr.recurrence_mode === "daily") {
+      recurrence = "daily";
+      bookDays = [0, 1, 2, 3, 4, 5, 6];
+    } else if (qr.recurrence_mode === "custom") {
+      bookDays =
+        qr.days_of_week.length > 0 ? [...qr.days_of_week] : [0, 1, 2, 3, 4, 5, 6];
+      recurrence = "daily";
+    }
+    readingOverrides = {
+      book_path: qr.book_path.trim(),
+      book_auto_complete: true,
+      book_goal_type: qr.goal_type,
+      book_pages_target: pagesTarget,
+      book_deadline: deadlineVal,
+      book_days_of_week: bookDays,
+      recurrence,
+    };
+  }
+
+  const created = await createTaskWithOverrides(
+    raw,
+    parsed,
+    dueDate,
+    projectId,
+    forcedStatus,
+    readingOverrides
+  );
+  if (created && qr) {
+    state.quickReading = createDefaultQuickReading();
+    if (created.book_path) {
+      void reconcileBluePagesSync(state.readingSync);
+    }
+  }
+  return created;
 }
 
 async function createTaskWithOverrides(
@@ -1982,7 +2178,8 @@ async function createTaskWithOverrides(
   parsed: ReturnType<typeof parseQuickTask>,
   dueDate: string | null,
   projectId: string | null,
-  forcedStatus?: TaskStatus
+  forcedStatus?: TaskStatus,
+  extra?: Partial<CreateTaskInput>
 ): Promise<Task | null> {
   const title = parsed.title || raw;
   const input: CreateTaskInput = {
@@ -1991,8 +2188,9 @@ async function createTaskWithOverrides(
     due_time: parsed.due_time,
     project_id: projectId,
     priority: parsed.priority,
-    recurrence: parsed.recurrence,
+    recurrence: extra?.recurrence !== undefined ? extra.recurrence : parsed.recurrence,
     status: forcedStatus,
+    ...(extra ?? {}),
   };
 
   try {
@@ -2085,7 +2283,7 @@ async function handleRescheduleTask(
 }
 
 async function handleQuickAddSubmit(): Promise<void> {
-  const created = await createTaskFromRawText(state.quickInput);
+  const created = await createTaskFromRawText(state.quickInput, undefined, true);
   if (!created) return;
   state.quickInput = "";
   render();
@@ -2315,6 +2513,17 @@ async function handleSaveHabit(): Promise<void> {
         : null;
 
   const reminderVal = draft.reminder_time.trim() || null;
+  const bookSyncModeVal =
+    draft.book_sync_mode === "any" || draft.book_sync_mode === "book"
+      ? draft.book_sync_mode
+      : null;
+  const bookPathVal =
+    bookSyncModeVal === "book" ? draft.book_path.trim() || null : null;
+  if (bookSyncModeVal === "book" && !bookPathVal) {
+    draft.error = "Escolha ou cole o caminho do livro para sincronizar com o Blue Pages.";
+    renderPreservingHabitModalScroll();
+    return;
+  }
 
   draft.saving = true;
   draft.error = null;
@@ -2336,6 +2545,8 @@ async function handleSaveHabit(): Promise<void> {
         target: targetNum,
         unit: unitVal,
         reminder_time: reminderVal,
+        book_sync_mode: bookSyncModeVal,
+        book_path: bookPathVal,
       });
       const idx = state.store.habits.findIndex((h) => h.id === updated.id);
       if (idx !== -1) state.store.habits[idx] = updated;
@@ -2352,6 +2563,8 @@ async function handleSaveHabit(): Promise<void> {
         target: targetNum,
         unit: unitVal,
         reminder_time: reminderVal,
+        book_sync_mode: bookSyncModeVal,
+        book_path: bookPathVal,
       };
       const created = await createHabit(input);
       state.store.habits.push(created);
@@ -2361,6 +2574,9 @@ async function handleSaveHabit(): Promise<void> {
     state.habitModalOpen = false;
     state.habitDraft = createDefaultHabitDraft();
     render();
+    if (bookSyncModeVal) {
+      void reconcileBluePagesSync(state.readingSync);
+    }
   } catch (err) {
     state.habitDraft.error = formatError(err);
     state.habitDraft.saving = false;
@@ -2381,6 +2597,66 @@ async function handleDeleteHabit(id: string): Promise<void> {
     render();
   } catch (err) {
     showToast(`Erro ao excluir hábito: ${formatError(err)}`, "error");
+  }
+}
+
+const autoCompletingBookTaskIds = new Set<string>();
+const syncingBookHabitKeys = new Set<string>();
+
+async function reconcileBluePagesSync(sync: BluePagesSync): Promise<void> {
+  state.readingSync = sync ?? structuredClone(EMPTY_BLUE_PAGES_SYNC);
+  const todayIso = getTodayISO();
+
+  for (const task of [...state.store.tasks]) {
+    const rst = computeTaskReadingStatus(task, state.readingSync, todayIso);
+    if (rst?.shouldAutoComplete && !autoCompletingBookTaskIds.has(task.id)) {
+      autoCompletingBookTaskIds.add(task.id);
+      void handleToggleTask(task.id).finally(() => {
+        autoCompletingBookTaskIds.delete(task.id);
+      });
+    }
+  }
+
+  for (const habit of [...state.store.habits]) {
+    if (!habit.book_sync_mode) continue;
+    const rst = computeHabitReadingStatus(habit, state.readingSync, todayIso);
+    if (!rst) continue;
+    const goal = getHabitGoal(habit);
+    const desired = rst.completed
+      ? Math.max(rst.pagesReadToday, goal)
+      : rst.pagesReadToday;
+    const current = getHabitValue(habit, todayIso);
+    if (Math.abs(desired - current) < 1e-6) continue;
+    if (desired === 0 && current === 0) continue;
+
+    const lockKey = `${habit.id}:${todayIso}:${desired}`;
+    if (syncingBookHabitKeys.has(lockKey)) continue;
+    syncingBookHabitKeys.add(lockKey);
+    void handleLogHabit(habit.id, todayIso, desired).finally(() => {
+      syncingBookHabitKeys.delete(lockKey);
+    });
+  }
+
+  render();
+  const pomoSnap = pomodoro.getSnapshot();
+  if (pomoSnap.target) {
+    renderPomodoroBar();
+    renderPomodoroOverlay();
+  }
+}
+
+async function handleOpenTaskBook(taskId: string): Promise<void> {
+  const task = state.store.tasks.find((t) => t.id === taskId);
+  if (!task?.book_path) return;
+  const book = getBookProgressForPath(state.readingSync, task.book_path);
+  try {
+    await openInBluePages(
+      task.book_path,
+      book && book.current_page > 0 ? book.current_page : null,
+      state.config.blue_pages_binary ?? null
+    );
+  } catch (err) {
+    showToast(formatError(err), "error");
   }
 }
 
@@ -2958,12 +3234,173 @@ function renderQuickTokensHtml(raw: string): string {
   `;
 }
 
+function renderQuickReadingPanel(): string {
+  if (!state.quickReading.enabled) return "";
+  const qr = state.quickReading;
+  const detectedBooks = listDetectedBooks(state.readingSync);
+  const selectedDropdownVal = qr.manualPathMode
+    ? "__manual__"
+    : detectedBooks.some((b) => b.path === qr.book_path)
+      ? qr.book_path
+      : "__manual__";
+
+  const bookOptions: CustomSelectOption[] = [
+    ...detectedBooks.map((b) => ({
+      value: b.path,
+      label: b.book.title || bookBasename(b.path),
+    })),
+    {
+      value: "__manual__",
+      label: "Informar caminho manualmente...",
+    },
+  ];
+
+  const daysHtml = HABIT_WEEKDAY_LABELS.map((lbl, idx) => {
+    const active = qr.days_of_week.includes(idx);
+    return `
+      <button
+        type="button"
+        class="reading-day-pill${active ? " active" : ""}"
+        data-quick-reading-day="${idx}"
+      >${lbl}</button>
+    `;
+  }).join("");
+
+  let deadlinePreviewHtml = "";
+  if (qr.goal_type === "deadline") {
+    const todayIso = getTodayISO();
+    const st = computeTaskReadingStatus(
+      {
+        completed: false,
+        book_path: qr.book_path || null,
+        book_auto_complete: true,
+        book_goal_type: "deadline",
+        book_pages_target: null,
+        book_deadline: /^\d{4}-\d{2}-\d{2}$/.test(qr.deadline)
+          ? qr.deadline
+          : todayIso,
+      },
+      state.readingSync,
+      todayIso
+    );
+    if (!qr.book_path.trim()) {
+      deadlinePreviewHtml = `<span class="quick-reading-hint">Selecione um livro para calcular a meta diária.</span>`;
+    } else if (!st || st.missingTotalForDeadline) {
+      deadlinePreviewHtml = `<span class="quick-reading-hint">Total de páginas será calculado ao abrir o livro no Blue Pages.</span>`;
+    } else if (st.completed) {
+      deadlinePreviewHtml = `<span class="quick-reading-hint met">Livro já concluído (100%).</span>`;
+    } else {
+      const daysTxt = st.isOverdue
+        ? `Prazo vencido há ${st.overdueDays}d`
+        : `${st.daysRemaining}d restantes`;
+      deadlinePreviewHtml = `<span class="quick-reading-hint${st.isOverdue ? " overdue" : ""}">Meta hoje: <strong>${st.todayTarget} págs</strong> · ${st.remainingPages} págs (${daysTxt})</span>`;
+    }
+  }
+
+  return `
+    <div class="quick-reading-panel">
+      <div class="quick-reading-row">
+        <div class="quick-reading-field book">
+          <span class="detail-label">Livro (Blue Pages)</span>
+          ${
+            detectedBooks.length > 0
+              ? renderCustomSelect({
+                  id: "quick-reading-book",
+                  value: selectedDropdownVal,
+                  options: bookOptions,
+                })
+              : ""
+          }
+          ${
+            qr.manualPathMode || detectedBooks.length === 0
+              ? `<input
+                  type="text"
+                  id="input-quick-reading-path"
+                  class="compact-input mono"
+                  placeholder="/caminho/absoluto/do/livro.epub"
+                  value="${escapeHtml(qr.book_path)}"
+                  autocomplete="off"
+                />`
+              : ""
+          }
+        </div>
+
+        <div class="quick-reading-field meta">
+          <span class="detail-label">Meta de páginas</span>
+          <div class="quick-reading-inline">
+            <div class="reading-mini-switch">
+              <button
+                type="button"
+                class="reading-mini-btn${qr.goal_type === "pages" ? " active" : ""}"
+                data-quick-reading-goal="pages"
+              >Quantidade</button>
+              <button
+                type="button"
+                class="reading-mini-btn${qr.goal_type === "deadline" ? " active" : ""}"
+                data-quick-reading-goal="deadline"
+              >Por prazo</button>
+            </div>
+            ${
+              qr.goal_type === "pages"
+                ? `<div class="quick-reading-num-wrap">
+                    <input
+                      type="number"
+                      min="1"
+                      max="5000"
+                      id="input-quick-reading-pages"
+                      class="compact-input quick-reading-num"
+                      value="${escapeHtml(qr.pages_target)}"
+                    />
+                    <span class="quick-reading-unit">págs</span>
+                  </div>`
+                : `<input
+                    type="date"
+                    id="input-quick-reading-deadline"
+                    class="compact-input"
+                    value="${escapeHtml(qr.deadline)}"
+                  />`
+            }
+          </div>
+          ${deadlinePreviewHtml}
+        </div>
+      </div>
+
+      <div class="quick-reading-rec-row">
+        <span class="detail-label">Recorrência</span>
+        <div class="reading-mini-switch">
+          <button
+            type="button"
+            class="reading-mini-btn${qr.recurrence_mode === "none" ? " active" : ""}"
+            data-quick-reading-rec="none"
+          >Pontual</button>
+          <button
+            type="button"
+            class="reading-mini-btn${qr.recurrence_mode === "daily" ? " active" : ""}"
+            data-quick-reading-rec="daily"
+          >Todo dia</button>
+          <button
+            type="button"
+            class="reading-mini-btn${qr.recurrence_mode === "custom" ? " active" : ""}"
+            data-quick-reading-rec="custom"
+          >Dias da semana</button>
+        </div>
+        ${
+          qr.recurrence_mode === "custom"
+            ? `<div class="reading-days-inline">${daysHtml}</div>`
+            : ""
+        }
+      </div>
+    </div>
+  `;
+}
+
 function renderQuickAddBar(): string {
   if (state.view.kind === "completed" || state.view.kind === "habits") {
     return "";
   }
-  const placeholder =
-    state.view.kind === "today"
+  const placeholder = state.quickReading.enabled
+    ? "Título opcional (ou deixe em branco para usar o nome do livro)..."
+    : state.view.kind === "today"
       ? "Nova tarefa... ex: Estudar física toda segunda às 19h #ifam p1"
       : state.view.kind === "project"
         ? "Adicionar tarefa neste projeto... ex: Revisar rascunho amanhã pela manhã"
@@ -2990,8 +3427,22 @@ function renderQuickAddBar(): string {
             spellcheck="false"
           />
         </div>
+        <button
+          type="button"
+          class="quick-reading-toggle${state.quickReading.enabled ? " active" : ""}"
+          id="btn-toggle-quick-reading"
+          aria-pressed="${state.quickReading.enabled}"
+          title="Definir como tarefa de leitura (Blue Pages)"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/>
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>
+          </svg>
+          <span>Leitura</span>
+        </button>
         <button type="submit" class="quick-add-submit">Adicionar</button>
       </div>
+      ${renderQuickReadingPanel()}
       <div id="quick-tokens-container">${renderQuickTokensHtml(state.quickInput)}</div>
     </form>
   `;
@@ -3147,6 +3598,46 @@ async function handleReorderHabits(orderedIds: string[]): Promise<void> {
   }
 }
 
+const readingExpandedTaskIds = new Set<string>();
+
+function renderTaskBookProgressHtml(task: Task): string {
+  const st = computeTaskReadingStatus(task, state.readingSync, getTodayISO());
+  if (!st) return "";
+
+  let goalChipHtml = "";
+  if (st.goalType === "pages" && st.todayTarget !== null) {
+    goalChipHtml = `<span class="task-book-goal${st.todayGoalMet ? " met" : ""}">${st.pagesReadToday} / ${st.todayTarget} págs hoje</span>`;
+  } else if (st.goalType === "deadline") {
+    if (st.completed) {
+      goalChipHtml = `<span class="task-book-goal met">Concluído</span>`;
+    } else if (st.missingTotalForDeadline) {
+      goalChipHtml = `<span class="task-book-goal muted">Aguardando total de págs</span>`;
+    } else if (st.todayTarget !== null) {
+      const dueNote = st.isOverdue
+        ? ` · prazo vencido`
+        : st.daysRemaining !== null
+          ? ` · ${st.daysRemaining}d`
+          : "";
+      goalChipHtml = `<span class="task-book-goal${st.todayGoalMet ? " met" : st.isOverdue ? " overdue" : ""}">${st.pagesReadToday} / ${st.todayTarget} págs hoje${escapeHtml(dueNote)}</span>`;
+    }
+  }
+
+  return `
+    <div class="task-book-progress" title="${escapeHtml(task.book_path ?? st.title)}">
+      <div class="task-book-line">
+        <span class="task-book-title">${escapeHtml(st.title)}</span>
+        <span class="task-book-right">
+          ${goalChipHtml}
+          <span class="task-book-label">${escapeHtml(st.totalProgressLabel)}</span>
+        </span>
+      </div>
+      <div class="task-book-bar-track">
+        <div class="task-book-bar-fill${st.completed ? " completed" : ""}" style="width:${st.totalPercent.toFixed(1)}%"></div>
+      </div>
+    </div>
+  `;
+}
+
 function renderTaskItem(
   task: Task,
   showDate: boolean,
@@ -3197,6 +3688,11 @@ function renderTaskItem(
       `<span class="meta-chip doing-indicator">• em andamento</span>`
     );
   }
+  if (task.book_path && !getBookProgressForPath(state.readingSync, task.book_path)) {
+    metaChips.push(
+      `<span class="meta-chip book-chip" title="${escapeHtml(task.book_path)}">${escapeHtml(bookBasename(task.book_path))}</span>`
+    );
+  }
 
   const checkPrioClass = task.priority < 4 ? ` p${task.priority}` : "";
   const detailPanel = isExpanded
@@ -3241,6 +3737,7 @@ function renderTaskItem(
               ? `<div class="task-meta">${metaChips.join("")}</div>`
               : ""
           }
+          ${renderTaskBookProgressHtml(task)}
         </div>
         <div class="task-row-actions">
           ${
@@ -3284,6 +3781,31 @@ function renderTaskDetailPanel(
   subtasksDone: number,
   subtasksTotal: number
 ): string {
+  const detectedBooks = listDetectedBooks(state.readingSync);
+  const selectedBookInList = detectedBooks.some((b) => b.path === task.book_path)
+    ? (task.book_path ?? "")
+    : "";
+  const isBookEnabled =
+    Boolean(task.book_path) || readingExpandedTaskIds.has(task.id);
+  const effectiveGoalType: TaskBookGoalType =
+    task.book_goal_type === "deadline" ? "deadline" : "pages";
+  const taskBookDays = task.book_days_of_week ?? [];
+  let deadlineDetailPreview = "";
+  if (isBookEnabled && effectiveGoalType === "deadline") {
+    const todayIso = getTodayISO();
+    const st = computeTaskReadingStatus(task, state.readingSync, todayIso);
+    if (!task.book_path) {
+      deadlineDetailPreview = `<span class="field-hint">Informe ou selecione o livro para calcular a meta diária.</span>`;
+    } else if (st?.missingTotalForDeadline) {
+      deadlineDetailPreview = `<span class="field-hint">Total de páginas ainda não sincronizado pelo Blue Pages.</span>`;
+    } else if (st && st.todayTarget !== null && !st.completed) {
+      const daysTxt = st.isOverdue
+        ? `Prazo vencido há ${st.overdueDays}d`
+        : `${st.daysRemaining} ${st.daysRemaining === 1 ? "dia restante" : "dias restantes"}`;
+      deadlineDetailPreview = `<span class="field-hint">Meta hoje: <strong>${st.todayTarget} págs</strong> · ${st.remainingPages} págs restantes (${daysTxt})</span>`;
+    }
+  }
+
   return `
       <div class="task-detail-panel">
         <div class="detail-grid">
@@ -3341,6 +3863,112 @@ function renderTaskDetailPanel(
               options: buildRecurrenceSelectOptions(),
             })}
           </div>
+        </div>
+
+        <div class="detail-book-section">
+          <div class="detail-book-head">
+            <label class="detail-book-toggle-label">
+              <input
+                type="checkbox"
+                data-detail-book-toggle="${escapeHtml(task.id)}"
+                ${isBookEnabled ? "checked" : ""}
+              />
+              <span>Leitura (Blue Pages)</span>
+            </label>
+            ${
+              task.book_path
+                ? `<button type="button" class="btn-ghost-xs" data-open-book-task="${escapeHtml(task.id)}" title="Abrir livro no Blue Pages">Abrir no Blue Pages</button>`
+                : ""
+            }
+          </div>
+          ${
+            isBookEnabled
+              ? `
+                <div class="detail-book-controls">
+                  ${
+                    detectedBooks.length > 0
+                      ? renderCustomSelect({
+                          id: `task-book:${task.id}`,
+                          value: selectedBookInList,
+                          options: [
+                            { value: "", label: "Escolher livro detectado..." },
+                            ...detectedBooks.map((item) => ({
+                              value: item.path,
+                              label: item.book.title || bookBasename(item.path),
+                            })),
+                          ],
+                        })
+                      : ""
+                  }
+                  <input
+                    type="text"
+                    class="compact-input mono"
+                    placeholder="/caminho/do/livro.epub (ou .pdf)"
+                    data-detail-book-path="${escapeHtml(task.id)}"
+                    value="${escapeHtml(task.book_path ?? "")}"
+                    autocomplete="off"
+                  />
+                </div>
+
+                <div class="detail-book-goal-row">
+                  <div class="reading-mini-switch">
+                    <button
+                      type="button"
+                      class="reading-mini-btn${effectiveGoalType === "pages" ? " active" : ""}"
+                      data-detail-book-goal-type="${escapeHtml(task.id)}"
+                      data-goal-type="pages"
+                    >Por páginas</button>
+                    <button
+                      type="button"
+                      class="reading-mini-btn${effectiveGoalType === "deadline" ? " active" : ""}"
+                      data-detail-book-goal-type="${escapeHtml(task.id)}"
+                      data-goal-type="deadline"
+                    >Por prazo</button>
+                  </div>
+                  ${
+                    effectiveGoalType === "pages"
+                      ? `<div class="quick-reading-num-wrap">
+                          <input
+                            type="number"
+                            min="1"
+                            max="5000"
+                            class="compact-input quick-reading-num"
+                            data-detail-book-pages="${escapeHtml(task.id)}"
+                            value="${escapeHtml(String(task.book_pages_target ?? 15))}"
+                          />
+                          <span class="quick-reading-unit">págs</span>
+                        </div>`
+                      : `<input
+                          type="date"
+                          class="compact-input"
+                          data-detail-book-deadline="${escapeHtml(task.id)}"
+                          value="${escapeHtml(task.book_deadline ?? "")}"
+                        />`
+                  }
+                </div>
+                ${deadlineDetailPreview}
+
+                <div class="detail-book-days-row">
+                  <span class="detail-label">Dias da semana (recorrente):</span>
+                  <div class="reading-days-inline">
+                    ${HABIT_WEEKDAY_LABELS.map((lbl, idx) => {
+                      const active = taskBookDays.includes(idx);
+                      return `<button type="button" class="reading-day-pill${active ? " active" : ""}" data-detail-book-day="${idx}" data-task-id="${escapeHtml(task.id)}">${lbl}</button>`;
+                    }).join("")}
+                  </div>
+                </div>
+
+                <label class="detail-book-auto">
+                  <input
+                    type="checkbox"
+                    data-detail-book-auto="${escapeHtml(task.id)}"
+                    ${task.book_auto_complete !== false ? "checked" : ""}
+                  />
+                  <span>Concluir automaticamente ao atingir a meta ou 100%</span>
+                </label>
+              `
+              : ""
+          }
         </div>
 
         <div class="detail-field">
@@ -3441,13 +4069,44 @@ function renderTaskSection(
   `;
 }
 
+function renderHabitBookMetaHtml(habit: Habit, dateISO: string): string {
+  const rst = computeHabitReadingStatus(habit, state.readingSync, dateISO);
+  if (!rst) return "";
+  const pagesLabel = `${rst.pagesReadToday} / ${rst.todayTarget} págs hoje`;
+  if (habit.book_sync_mode === "any") {
+    return `
+      <div class="habit-book-meta">
+        <span class="habit-book-today${rst.todayGoalMet ? " met" : ""}">${pagesLabel} · qualquer livro</span>
+      </div>
+    `;
+  }
+  const bookTitle = rst.title || "Livro";
+  return `
+    <div class="habit-book-meta">
+      <div class="habit-book-line">
+        <span class="habit-book-today${rst.todayGoalMet ? " met" : ""}">${pagesLabel}</span>
+        ${
+          rst.totalProgressLabel
+            ? `<span class="habit-book-overall">${escapeHtml(bookTitle)} · ${escapeHtml(rst.totalProgressLabel)}</span>`
+            : ""
+        }
+      </div>
+      ${
+        rst.book
+          ? `<div class="habit-book-bar-track"><div class="habit-book-bar-fill${rst.completed ? " completed" : ""}" style="width:${rst.totalPercent.toFixed(1)}%"></div></div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderHabitBlock(habit: Habit, dateISO: string): string {
   const current = getHabitValue(habit, dateISO);
   const goal = getHabitGoal(habit);
   const done = isHabitCompletedOn(habit, dateISO);
   const pct = Math.min(100, Math.round((current / goal) * 100));
   const dndKey = `habit:${habit.id}`;
-  const showProgressBar = habit.measure_type !== "boolean";
+  const showProgressBar = habit.measure_type !== "boolean" && !habit.book_sync_mode;
 
   const metaParts: string[] = [];
   if (habit.reminder_time) {
@@ -3455,7 +4114,9 @@ function renderHabitBlock(habit: Habit, dateISO: string): string {
       `<span class="meta-chip time" title="Horário âncora do hábito"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>${escapeHtml(habit.reminder_time)}</span>`
     );
   }
-  metaParts.push(`<span class="meta-chip habit-kind-chip">hábito</span>`);
+  metaParts.push(
+    `<span class="meta-chip habit-kind-chip">${habit.book_sync_mode ? "leitura" : "hábito"}</span>`
+  );
 
   return `
     <div
@@ -3473,6 +4134,7 @@ function renderHabitBlock(habit: Habit, dateISO: string): string {
         <div class="habit-block-body">
           <div class="habit-block-title">${escapeHtml(habit.name)}</div>
           <div class="task-meta">${metaParts.join("")}</div>
+          ${renderHabitBookMetaHtml(habit, dateISO)}
         </div>
         ${renderHabitControls(habit, dateISO, "today")}
       </div>
@@ -3645,6 +4307,18 @@ function renderHabitControls(
         >
           ${done ? "✓ Feito" : "Marcar"}
         </button>
+        ${
+          allowFocus && habit.book_sync_mode
+            ? `<button
+          type="button"
+          class="habit-focus-btn"
+          data-start-focus-habit="${escapeHtml(habit.id)}"
+          data-habit-date="${escapeHtml(dateISO)}"
+          title="Abrir no Blue Pages e iniciar Pomodoro"
+          aria-label="Focar leitura em ${escapeHtml(habit.name)}"
+        >▶</button>`
+            : ""
+        }
       </div>
     `;
   }
@@ -3671,6 +4345,18 @@ function renderHabitControls(
           data-habit-date="${escapeHtml(dateISO)}"
           title="Somar 1"
         >+</button>
+        ${
+          allowFocus && habit.book_sync_mode
+            ? `<button
+          type="button"
+          class="habit-focus-btn"
+          data-start-focus-habit="${escapeHtml(habit.id)}"
+          data-habit-date="${escapeHtml(dateISO)}"
+          title="Abrir no Blue Pages e iniciar Pomodoro"
+          aria-label="Focar leitura em ${escapeHtml(habit.name)}"
+        >▶</button>`
+            : ""
+        }
       </div>
     `;
   }
@@ -3762,6 +4448,18 @@ function renderHabitControls(
               title="Clique para digitar valor"
             >${formatHabitNumber(current)} / ${formatHabitNumber(goal)}${escapeHtml(unitLabel)}</button>`
       }
+      ${
+        allowFocus && habit.book_sync_mode
+          ? `<button
+        type="button"
+        class="habit-focus-btn"
+        data-start-focus-habit="${escapeHtml(habit.id)}"
+        data-habit-date="${escapeHtml(dateISO)}"
+        title="Abrir no Blue Pages e iniciar Pomodoro"
+        aria-label="Focar leitura em ${escapeHtml(habit.name)}"
+      >▶</button>`
+          : ""
+      }
     </div>
   `;
 }
@@ -3784,7 +4482,7 @@ function renderHabitsView(): string {
       const weekCells = getLast7DaysCells(habit, now);
       const isConfirmingDel = state.confirmDeleteHabitId === habit.id;
 
-      const showProgressBar = habit.measure_type !== "boolean";
+      const showProgressBar = habit.measure_type !== "boolean" && !habit.book_sync_mode;
 
       const cellsHtml = weekCells
         .map((cell) => {
@@ -3835,6 +4533,7 @@ function renderHabitsView(): string {
                       : ""
                   }
                 </div>
+                ${renderHabitBookMetaHtml(habit, todayIso)}
               </div>
             </div>
 
@@ -4060,6 +4759,7 @@ function renderKanbanCard(
               ? `<div class="kanban-card-meta">${metaChips.join("")}</div>`
               : ""
           }
+          ${renderTaskBookProgressHtml(task)}
         </div>
         <div class="kanban-card-actions">
           ${
@@ -4434,6 +5134,7 @@ function renderCalendarView(): string {
                                 ? `<div class="cal-task-meta">${chips.join("")}</div>`
                                 : ""
                             }
+                            ${renderTaskBookProgressHtml(task)}
                           </div>
                           <div class="cal-task-actions">
                             ${
@@ -5355,6 +6056,17 @@ function renderSettingsModal(): string {
                     </div>`
                   : ""
               }
+              <div class="field settings-bluepages-field">
+                <label class="field-label" for="input-blue-pages-bin">Binário do Blue Pages (opcional)</label>
+                <input
+                  id="input-blue-pages-bin"
+                  class="compact-input mono"
+                  type="text"
+                  placeholder="blue-pages (usa $PATH por padrão)"
+                  value="${escapeHtml(d.blue_pages_binary ?? "")}"
+                  autocomplete="off"
+                />
+              </div>
             </div>
           </section>
 
@@ -5607,6 +6319,76 @@ function renderHabitModal(): string {
               </button>
             </div>
             ${targetInputsHtml}
+          </section>
+
+          <section class="habit-section-card">
+            <label class="habit-reading-toggle-row">
+              <input
+                type="checkbox"
+                id="chk-habit-reading"
+                ${d.book_sync_mode !== "" ? "checked" : ""}
+              />
+              <span>Leitura (Blue Pages)</span>
+            </label>
+            ${
+              d.book_sync_mode !== ""
+                ? (() => {
+                    const books = listDetectedBooks(state.readingSync);
+                    const matched = books.some((b) => b.path === d.book_path)
+                      ? d.book_path
+                      : "";
+                    return `
+                      <div class="habit-sync-pills">
+                        <button type="button" class="habit-freq-pill${d.book_sync_mode === "book" ? " active" : ""}" data-habit-book-mode="book">Livro específico</button>
+                        <button type="button" class="habit-freq-pill${d.book_sync_mode === "any" ? " active" : ""}" data-habit-book-mode="any">Qualquer livro</button>
+                      </div>
+                      ${
+                        d.book_sync_mode === "book"
+                          ? `<div class="habit-book-picker">
+                              ${
+                                books.length > 0
+                                  ? renderCustomSelect({
+                                      id: "habit-book",
+                                      value: matched,
+                                      options: [
+                                        { value: "", label: "Escolher livro detectado..." },
+                                        ...books.map((b) => ({
+                                          value: b.path,
+                                          label: b.book.title || bookBasename(b.path),
+                                        })),
+                                      ],
+                                    })
+                                  : ""
+                              }
+                              <input
+                                id="input-habit-book-path"
+                                type="text"
+                                class="compact-input mono"
+                                placeholder="/caminho/absoluto/do/livro.epub"
+                                value="${escapeHtml(d.book_path)}"
+                                autocomplete="off"
+                              />
+                            </div>`
+                          : ""
+                      }
+                      <div class="habit-target-row single">
+                        <div class="field">
+                          <label class="field-label" for="input-habit-reading-pages">Meta diária de leitura (páginas)</label>
+                          <input
+                            id="input-habit-reading-pages"
+                            type="number"
+                            min="1"
+                            step="1"
+                            class="compact-input"
+                            value="${escapeHtml(d.target || "15")}"
+                          />
+                        </div>
+                      </div>
+                    `;
+                  })()
+                : ""
+            }
+            <span class="field-hint">Quando ativo, atualiza as páginas lidas hoje em tempo real e conclui o hábito ao bater a meta ou 100% do livro.</span>
           </section>
 
           <section class="habit-section-card">
@@ -6269,6 +7051,71 @@ function bindEvents(): void {
         renderPreservingHabitModalScroll();
       });
 
+    const habitReadingChk = document.getElementById(
+      "chk-habit-reading"
+    ) as HTMLInputElement | null;
+    habitReadingChk?.addEventListener("change", () => {
+      if (habitReadingChk.checked) {
+        const books = listDetectedBooks(state.readingSync);
+        state.habitDraft.book_sync_mode = "book";
+        if (!state.habitDraft.book_path && books.length > 0) {
+          state.habitDraft.book_path = books[0].path;
+        }
+        state.habitDraft.measure_type = "value";
+        if (
+          !state.habitDraft.target ||
+          state.habitDraft.target === "3" ||
+          state.habitDraft.target === "1"
+        ) {
+          state.habitDraft.target = "15";
+        }
+        if (
+          !state.habitDraft.unit ||
+          state.habitDraft.unit === "km" ||
+          state.habitDraft.unit === "min"
+        ) {
+          state.habitDraft.unit = "págs";
+        }
+      } else {
+        state.habitDraft.book_sync_mode = "";
+        state.habitDraft.book_path = "";
+      }
+      renderPreservingHabitModalScroll();
+    });
+
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-habit-book-mode]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = (btn.dataset.habitBookMode ?? "") as "" | HabitBookSyncMode;
+          state.habitDraft.book_sync_mode = mode;
+          if (mode === "any" || mode === "book") {
+            if (state.habitDraft.measure_type !== "value") {
+              state.habitDraft.measure_type = "value";
+              state.habitDraft.target = "15";
+            }
+            if (!state.habitDraft.unit || state.habitDraft.unit === "km" || state.habitDraft.unit === "min") {
+              state.habitDraft.unit = "págs";
+            }
+          }
+          renderPreservingHabitModalScroll();
+        });
+      });
+
+    const habitBookPathInp = document.getElementById(
+      "input-habit-book-path"
+    ) as HTMLInputElement | null;
+    habitBookPathInp?.addEventListener("input", () => {
+      state.habitDraft.book_path = habitBookPathInp.value;
+    });
+
+    const habitReadingPagesInp = document.getElementById(
+      "input-habit-reading-pages"
+    ) as HTMLInputElement | null;
+    habitReadingPagesInp?.addEventListener("input", () => {
+      state.habitDraft.target = habitReadingPagesInp.value;
+    });
+
     document
       .getElementById("btn-save-habit")
       ?.addEventListener("click", () => {
@@ -6421,6 +7268,89 @@ function bindEvents(): void {
       e.preventDefault();
       void handleQuickAddSubmit();
     });
+  }
+
+  document
+    .getElementById("btn-toggle-quick-reading")
+    ?.addEventListener("click", () => {
+      const next = !state.quickReading.enabled;
+      state.quickReading.enabled = next;
+      if (next) {
+        const detected = listDetectedBooks(state.readingSync);
+        if (!state.quickReading.book_path && detected.length > 0) {
+          state.quickReading.book_path = detected[0].path;
+          state.quickReading.manualPathMode = false;
+        } else if (detected.length === 0) {
+          state.quickReading.manualPathMode = true;
+        }
+      }
+      render();
+    });
+
+  if (state.quickReading.enabled) {
+    const qrPathInp = document.getElementById(
+      "input-quick-reading-path"
+    ) as HTMLInputElement | null;
+    qrPathInp?.addEventListener("input", () => {
+      state.quickReading.book_path = qrPathInp.value;
+    });
+
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-quick-reading-goal]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const g = btn.dataset.quickReadingGoal as TaskBookGoalType | undefined;
+          if (!g || g === state.quickReading.goal_type) return;
+          state.quickReading.goal_type = g;
+          render();
+        });
+      });
+
+    const qrPagesInp = document.getElementById(
+      "input-quick-reading-pages"
+    ) as HTMLInputElement | null;
+    qrPagesInp?.addEventListener("input", () => {
+      state.quickReading.pages_target = qrPagesInp.value;
+    });
+
+    const qrDeadlineInp = document.getElementById(
+      "input-quick-reading-deadline"
+    ) as HTMLInputElement | null;
+    qrDeadlineInp?.addEventListener("change", () => {
+      state.quickReading.deadline = qrDeadlineInp.value;
+      render();
+    });
+
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-quick-reading-rec]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const r = btn.dataset.quickReadingRec as
+            | "none"
+            | "daily"
+            | "custom"
+            | undefined;
+          if (!r || r === state.quickReading.recurrence_mode) return;
+          state.quickReading.recurrence_mode = r;
+          render();
+        });
+      });
+
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-quick-reading-day]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const day = Number(btn.dataset.quickReadingDay);
+          if (!Number.isInteger(day) || day < 0 || day > 6) return;
+          const exists = state.quickReading.days_of_week.includes(day);
+          let nextDays = exists
+            ? state.quickReading.days_of_week.filter((d) => d !== day)
+            : [...state.quickReading.days_of_week, day].sort((a, b) => a - b);
+          if (nextDays.length === 0) nextDays = [day];
+          state.quickReading.days_of_week = nextDays;
+          render();
+        });
+      });
   }
 
   // Task interactions
@@ -6577,6 +7507,44 @@ function bindEvents(): void {
           return;
         }
 
+        if (id.startsWith("task-book:")) {
+          const taskId = id.slice("task-book:".length);
+          const task = state.store.tasks.find((t) => t.id === taskId);
+          if (task) {
+            const nextPath = val || null;
+            void handleUpdateTask({
+              ...task,
+              book_path: nextPath,
+              book_auto_complete: nextPath ? (task.book_auto_complete ?? true) : false,
+              book_goal_type: nextPath ? (task.book_goal_type ?? "pages") : null,
+              book_pages_target: nextPath ? (task.book_pages_target ?? 15) : null,
+            }).then(() => {
+              if (nextPath) void reconcileBluePagesSync(state.readingSync);
+            });
+          } else {
+            render();
+          }
+          return;
+        }
+
+        if (id === "quick-reading-book") {
+          if (val === "__manual__") {
+            state.quickReading.manualPathMode = true;
+            state.quickReading.book_path = "";
+          } else {
+            state.quickReading.manualPathMode = false;
+            state.quickReading.book_path = val;
+          }
+          render();
+          return;
+        }
+
+        if (id === "habit-book") {
+          state.habitDraft.book_path = val;
+          renderPreservingHabitModalScroll();
+          return;
+        }
+
         if (id.startsWith("preview-rec:")) {
           const key = id.slice("preview-rec:".length);
           const draft = state.importDrafts.find((d) => d.key === key);
@@ -6662,6 +7630,185 @@ function bindEvents(): void {
         if (task && nextNotes !== task.notes) {
           void handleUpdateTask({ ...task, notes: nextNotes });
         }
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLInputElement>("[data-detail-book-toggle]")
+    .forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const taskId = chk.dataset.detailBookToggle;
+        if (!taskId) return;
+        const task = state.store.tasks.find((t) => t.id === taskId);
+        if (!task) return;
+
+        if (chk.checked) {
+          readingExpandedTaskIds.add(taskId);
+          const detected = listDetectedBooks(state.readingSync);
+          if (!task.book_path && detected.length > 0) {
+            void handleUpdateTask({
+              ...task,
+              book_path: detected[0].path,
+              book_auto_complete: true,
+              book_goal_type: "pages",
+              book_pages_target: 15,
+            }).then(() => {
+              void reconcileBluePagesSync(state.readingSync);
+            });
+          } else {
+            render();
+          }
+        } else {
+          readingExpandedTaskIds.delete(taskId);
+          if (task.book_path) {
+            void handleUpdateTask({
+              ...task,
+              book_path: null,
+              book_auto_complete: false,
+              book_goal_type: null,
+              book_pages_target: null,
+              book_deadline: null,
+              book_days_of_week: [],
+            });
+          } else {
+            render();
+          }
+        }
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLInputElement>("[data-detail-book-path]")
+    .forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const task = state.store.tasks.find(
+          (t) => t.id === inp.dataset.detailBookPath
+        );
+        const nextPath = inp.value.trim() || null;
+        if (task && nextPath !== (task.book_path ?? null)) {
+          void handleUpdateTask({
+            ...task,
+            book_path: nextPath,
+            book_auto_complete: nextPath ? (task.book_auto_complete ?? true) : false,
+            book_goal_type: nextPath ? (task.book_goal_type ?? "pages") : null,
+            book_pages_target: nextPath ? (task.book_pages_target ?? 15) : null,
+          }).then(() => {
+            if (nextPath) void reconcileBluePagesSync(state.readingSync);
+          });
+        }
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-detail-book-goal-type]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const taskId = btn.dataset.detailBookGoalType;
+        const g = btn.dataset.goalType as TaskBookGoalType | undefined;
+        const task = state.store.tasks.find((t) => t.id === taskId);
+        if (!task || !g) return;
+        if (g === "pages") {
+          void handleUpdateTask({
+            ...task,
+            book_goal_type: "pages",
+            book_pages_target: task.book_pages_target ?? 15,
+            book_deadline: null,
+          });
+        } else {
+          void handleUpdateTask({
+            ...task,
+            book_goal_type: "deadline",
+            book_deadline:
+              task.book_deadline ?? formatDateISO(addDays(new Date(), 14)),
+          });
+        }
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLInputElement>("[data-detail-book-pages]")
+    .forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const task = state.store.tasks.find(
+          (t) => t.id === inp.dataset.detailBookPages
+        );
+        if (!task) return;
+        const parsed = Number.parseInt(inp.value, 10);
+        const nextPages = Number.isFinite(parsed) && parsed >= 1 ? parsed : 15;
+        void handleUpdateTask({
+          ...task,
+          book_goal_type: "pages",
+          book_pages_target: nextPages,
+        }).then(() => {
+          void reconcileBluePagesSync(state.readingSync);
+        });
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLInputElement>("[data-detail-book-deadline]")
+    .forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const task = state.store.tasks.find(
+          (t) => t.id === inp.dataset.detailBookDeadline
+        );
+        if (!task) return;
+        const nextDeadline = inp.value.trim() || null;
+        void handleUpdateTask({
+          ...task,
+          book_goal_type: "deadline",
+          book_deadline: nextDeadline,
+        }).then(() => {
+          void reconcileBluePagesSync(state.readingSync);
+        });
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-detail-book-day]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const taskId = btn.dataset.taskId;
+        const day = Number(btn.dataset.detailBookDay);
+        const task = state.store.tasks.find((t) => t.id === taskId);
+        if (!task || !Number.isInteger(day) || day < 0 || day > 6) return;
+        const curDays = task.book_days_of_week ?? [];
+        const exists = curDays.includes(day);
+        const nextDays = exists
+          ? curDays.filter((d) => d !== day)
+          : [...curDays, day].sort((a, b) => a - b);
+        void handleUpdateTask({
+          ...task,
+          book_days_of_week: nextDays,
+          recurrence:
+            nextDays.length > 0 ? (task.recurrence ?? "daily") : task.recurrence,
+        });
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLInputElement>("[data-detail-book-auto]")
+    .forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const task = state.store.tasks.find(
+          (t) => t.id === chk.dataset.detailBookAuto
+        );
+        if (task) {
+          void handleUpdateTask({
+            ...task,
+            book_auto_complete: chk.checked,
+          });
+        }
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-open-book-task]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const taskId = btn.dataset.openBookTask;
+        if (taskId) void handleOpenTaskBook(taskId);
       });
     });
 
@@ -6923,6 +8070,13 @@ function bindEvents(): void {
     ) as HTMLInputElement | null;
     ollamaModel?.addEventListener("input", () => {
       state.draftConfig.ollama.model = ollamaModel.value;
+    });
+
+    const bluePagesBinInp = document.getElementById(
+      "input-blue-pages-bin"
+    ) as HTMLInputElement | null;
+    bluePagesBinInp?.addEventListener("input", () => {
+      state.draftConfig.blue_pages_binary = bluePagesBinInp.value.trim() || null;
     });
 
     document
@@ -7207,11 +8361,12 @@ async function bootstrap(): Promise<void> {
   });
   render();
   try {
-    const [config, store, autostart, trayOk] = await Promise.all([
+    const [config, store, autostart, trayOk, readingSync] = await Promise.all([
       loadConfig(),
       getStore(),
       getAutostartEnabled().catch(() => false),
       isTrayAvailable().catch(() => true),
+      getReadingProgress().catch(() => structuredClone(EMPTY_BLUE_PAGES_SYNC)),
     ]);
     state.config = {
       ...structuredClone(DEFAULT_CONFIG),
@@ -7227,12 +8382,19 @@ async function bootstrap(): Promise<void> {
       habits: sortHabitsByOrder(store.habits ?? []),
       daily_order: store.daily_order ?? {},
     };
+    await reconcileBluePagesSync(readingSync);
   } catch (err) {
     showToast(`Falha ao carregar dados locais: ${formatError(err)}`, "error");
   }
   render();
   updateTopPomodoroLine(pomodoro.getSnapshot());
   focusQuickInput();
+
+  void listen<BluePagesSync>("blue-pages-sync", (event) => {
+    if (event.payload) {
+      void reconcileBluePagesSync(event.payload);
+    }
+  }).catch(() => {});
 
   void listen<{ kind: string; id: string; title: string; body: string }>(
     "reminder-triggered",

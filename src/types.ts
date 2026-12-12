@@ -25,6 +25,8 @@ export interface Subtask {
 
 export type TaskStatus = "todo" | "doing" | "done";
 
+export type TaskBookGoalType = "pages" | "deadline";
+
 export interface Task {
   id: string;
   title: string;
@@ -40,6 +42,12 @@ export interface Task {
   subtasks: Subtask[];
   sort_order?: number;
   focused_minutes?: number;
+  book_path?: string | null;
+  book_auto_complete?: boolean;
+  book_goal_type?: TaskBookGoalType | null;
+  book_pages_target?: number | null;
+  book_deadline?: string | null;
+  book_days_of_week?: number[];
   created_at: string;
 }
 
@@ -59,6 +67,8 @@ export type HabitFrequencyMode = "daily" | "weekdays" | "custom";
 
 export type HabitMeasureType = "boolean" | "counter" | "duration" | "value";
 
+export type HabitBookSyncMode = "any" | "book";
+
 export interface Habit {
   id: string;
   name: string;
@@ -73,6 +83,8 @@ export interface Habit {
   reminder_time: string | null; // HH:MM
   logs: Record<string, number>; // YYYY-MM-DD -> valor
   sort_order?: number;
+  book_sync_mode?: HabitBookSyncMode | null;
+  book_path?: string | null;
   created_at: string;
 }
 
@@ -87,6 +99,23 @@ export interface CreateHabitInput {
   target?: number | null;
   unit?: string | null;
   reminder_time?: string | null;
+  book_sync_mode?: HabitBookSyncMode | null;
+  book_path?: string | null;
+}
+
+export interface BluePagesBook {
+  title: string;
+  current_page: number;
+  total_pages: number;
+  percent: number;
+  pages_read_today: number;
+  last_read_date: string;
+}
+
+export interface BluePagesSync {
+  version: number;
+  updated_at: string | null;
+  books: Record<string, BluePagesBook>;
 }
 
 export interface Store {
@@ -106,6 +135,12 @@ export interface CreateTaskInput {
   recurrence?: RecurrenceRule | null;
   status?: TaskStatus;
   subtasks?: string[];
+  book_path?: string | null;
+  book_auto_complete?: boolean;
+  book_goal_type?: TaskBookGoalType | null;
+  book_pages_target?: number | null;
+  book_deadline?: string | null;
+  book_days_of_week?: number[];
 }
 
 export interface CreateProjectInput {
@@ -156,4 +191,5 @@ export interface AppConfig {
   minimize_to_tray: boolean;
   start_minimized: boolean;
   sound_enabled: boolean;
+  blue_pages_binary?: string | null;
 }

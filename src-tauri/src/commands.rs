@@ -7,8 +7,9 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::llm::{self, LongTextRequest};
 use crate::models::{
-    normalize_task_status, AppConfig, CreateHabitInput, CreateProjectInput, CreateTaskInput,
-    Habit, ParsedLongText, Project, Store, Subtask, Task, ToggleTaskResult, UpdateProjectInput,
+    normalize_task_status, AppConfig, CreateHabitInput, CreateProjectInput,
+    CreateReadingGoalInput, CreateTaskInput, Habit, ParsedLongText, Project, ReadingGoal, Store,
+    Subtask, Task, ToggleTaskResult, UpdateProjectInput,
 };
 use crate::prompt::{
     build_long_text_prompt, normalize_date, normalize_recurrence, normalize_time,
@@ -91,6 +92,22 @@ fn build_task_from_input(input: CreateTaskInput) -> Result<Task, AppError> {
         })
         .collect();
 
+    let (
+        book_path,
+        book_auto_complete,
+        book_goal_type,
+        book_pages_target,
+        book_deadline,
+        book_days_of_week,
+    ) = sanitize_task_book_fields(
+        input.book_path,
+        input.book_auto_complete,
+        input.book_goal_type,
+        input.book_pages_target,
+        input.book_deadline,
+        input.book_days_of_week,
+    );
+
     Ok(Task {
         id: Uuid::new_v4().to_string(),
         title,
@@ -112,8 +129,67 @@ fn build_task_from_input(input: CreateTaskInput) -> Result<Task, AppError> {
         subtasks,
         sort_order: 0,
         focused_minutes: 0,
+        book_path,
+        book_auto_complete,
+        book_goal_type,
+        book_pages_target,
+        book_deadline,
+        book_days_of_week,
         created_at: Utc::now().to_rfc3339(),
     })
+}
+
+fn sanitize_task_book_fields(
+    book_path: Option<String>,
+    book_auto_complete: bool,
+    book_goal_type: Option<String>,
+    book_pages_target: Option<u32>,
+    book_deadline: Option<String>,
+    book_days_of_week: Vec<u8>,
+) -> (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<u32>,
+    Option<String>,
+    Vec<u8>,
+) {
+    let clean_path = book_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+
+    if clean_path.is_none() {
+        return (None, false, None, None, None, Vec::new());
+    }
+
+    let clean_goal_type = match book_goal_type.as_deref().map(str::trim) {
+        Some("pages") => Some("pages".to_string()),
+        Some("deadline") => Some("deadline".to_string()),
+        _ => None,
+    };
+
+    let clean_pages = match clean_goal_type.as_deref() {
+        Some("pages") => Some(book_pages_target.filter(|v| *v >= 1).unwrap_or(15)),
+        _ => book_pages_target.filter(|v| *v >= 1),
+    };
+
+    let clean_deadline = match clean_goal_type.as_deref() {
+        Some("deadline") => normalize_date(book_deadline),
+        _ => None,
+    };
+
+    let mut clean_days: Vec<u8> = book_days_of_week.into_iter().filter(|d| *d <= 6).collect();
+    clean_days.sort_unstable();
+    clean_days.dedup();
+
+    (
+        clean_path,
+        book_auto_complete,
+        clean_goal_type,
+        clean_pages,
+        clean_deadline,
+        clean_days,
+    )
 }
 
 #[tauri::command]
@@ -169,6 +245,27 @@ pub fn update_task(app: AppHandle, mut task: Task) -> Result<Task, AppError> {
         .notes
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
+    let (
+        book_path,
+        book_auto_complete,
+        book_goal_type,
+        book_pages_target,
+        book_deadline,
+        book_days_of_week,
+    ) = sanitize_task_book_fields(
+        task.book_path,
+        task.book_auto_complete,
+        task.book_goal_type,
+        task.book_pages_target,
+        task.book_deadline,
+        task.book_days_of_week,
+    );
+    task.book_path = book_path;
+    task.book_auto_complete = book_auto_complete;
+    task.book_goal_type = book_goal_type;
+    task.book_pages_target = book_pages_target;
+    task.book_deadline = book_deadline;
+    task.book_days_of_week = book_days_of_week;
 
     let mut store = storage::load_store(&app)?;
     let slot = store
@@ -231,8 +328,19 @@ fn compute_next_occurrence(base: NaiveDate, rule: &str) -> NaiveDate {
     }
 }
 
+fn compute_next_occurrence_for_weekdays(base: NaiveDate, days: &[u8]) -> NaiveDate {
+    for offset in 1..=7 {
+        let candidate = base + Duration::days(offset);
+        let dow = candidate.weekday().num_days_from_monday() as u8;
+        if days.contains(&dow) {
+            return candidate;
+        }
+    }
+    base + Duration::days(1)
+}
+
 fn apply_task_completion(task: &mut Task) -> Option<String> {
-    if let Some(rule) = task.recurrence.clone() {
+    if task.recurrence.is_some() || !task.book_days_of_week.is_empty() {
         let today = Local::now().date_naive();
         let current_due = task
             .due_date
@@ -243,7 +351,13 @@ fn apply_task_completion(task: &mut Task) -> Option<String> {
             Some(d) if d >= today => d,
             _ => today,
         };
-        let next_date = compute_next_occurrence(base, &rule);
+        let next_date = if !task.book_days_of_week.is_empty() {
+            compute_next_occurrence_for_weekdays(base, &task.book_days_of_week)
+        } else if let Some(rule) = task.recurrence.as_deref() {
+            compute_next_occurrence(base, rule)
+        } else {
+            base + Duration::days(1)
+        };
         let next_iso = next_date.format("%Y-%m-%d").to_string();
 
         task.due_date = Some(next_iso.clone());
@@ -622,6 +736,23 @@ fn sanitize_habit_fields(
     ))
 }
 
+fn normalize_book_sync(
+    mode: Option<String>,
+    path: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let clean_path = path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    match mode.as_deref().map(str::trim) {
+        Some("any") => (Some("any".to_string()), None),
+        Some("book") => match clean_path {
+            Some(p) => (Some("book".to_string()), Some(p)),
+            None => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
 #[tauri::command]
 pub fn create_habit(app: AppHandle, input: CreateHabitInput) -> Result<Habit, AppError> {
     let (
@@ -648,6 +779,9 @@ pub fn create_habit(app: AppHandle, input: CreateHabitInput) -> Result<Habit, Ap
         input.reminder_time,
     )?;
 
+    let (book_sync_mode, book_path) =
+        normalize_book_sync(input.book_sync_mode, input.book_path);
+
     let mut store = storage::load_store(&app)?;
     let next_order = store.habits.iter().map(|h| h.sort_order).max().unwrap_or(0) + 1;
     let habit = Habit {
@@ -664,6 +798,8 @@ pub fn create_habit(app: AppHandle, input: CreateHabitInput) -> Result<Habit, Ap
         reminder_time,
         logs: HashMap::new(),
         sort_order: next_order,
+        book_sync_mode,
+        book_path,
         created_at: Utc::now().to_rfc3339(),
     };
     store.habits.push(habit.clone());
@@ -697,6 +833,9 @@ pub fn update_habit(app: AppHandle, habit: Habit) -> Result<Habit, AppError> {
         habit.reminder_time,
     )?;
 
+    let (book_sync_mode, book_path) =
+        normalize_book_sync(habit.book_sync_mode, habit.book_path);
+
     let mut store = storage::load_store(&app)?;
     let slot = store
         .habits
@@ -714,6 +853,8 @@ pub fn update_habit(app: AppHandle, habit: Habit) -> Result<Habit, AppError> {
     slot.target = target;
     slot.unit = unit;
     slot.reminder_time = reminder_time;
+    slot.book_sync_mode = book_sync_mode;
+    slot.book_path = book_path;
 
     let updated = slot.clone();
     storage::save_store(&app, &store)?;
@@ -853,6 +994,155 @@ pub fn log_habit(
     Ok(updated)
 }
 
+fn sanitize_reading_goal_fields(
+    book_path: String,
+    title: Option<String>,
+    goal_type: String,
+    daily_pages: Option<u32>,
+    days_of_week: Vec<u8>,
+    deadline: Option<String>,
+) -> Result<
+    (
+        String,
+        Option<String>,
+        String,
+        Option<u32>,
+        Vec<u8>,
+        Option<String>,
+    ),
+    AppError,
+> {
+    let clean_path = book_path.trim().to_string();
+    if clean_path.is_empty() {
+        return Err(AppError::Validation(
+            "Informe o caminho do livro antes de salvar a meta.".to_string(),
+        ));
+    }
+
+    let clean_title = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    let clean_type = match goal_type.trim() {
+        "deadline" => "deadline".to_string(),
+        _ => "daily".to_string(),
+    };
+
+    if clean_type == "deadline" {
+        let clean_deadline = normalize_date(deadline).ok_or_else(|| {
+            AppError::Validation(
+                "Informe uma data limite válida para a meta por prazo (YYYY-MM-DD).".to_string(),
+            )
+        })?;
+        return Ok((
+            clean_path,
+            clean_title,
+            clean_type,
+            None,
+            Vec::new(),
+            Some(clean_deadline),
+        ));
+    }
+
+    let pages = match daily_pages {
+        Some(0) => {
+            return Err(AppError::Validation(
+                "A meta diária deve ser de pelo menos 1 página.".to_string(),
+            ));
+        }
+        Some(v) => v,
+        None => 15,
+    };
+
+    let mut clean_days: Vec<u8> = days_of_week.into_iter().filter(|d| *d <= 6).collect();
+    clean_days.sort_unstable();
+    clean_days.dedup();
+    if clean_days.is_empty() {
+        clean_days = vec![0, 1, 2, 3, 4, 5, 6];
+    }
+
+    Ok((
+        clean_path,
+        clean_title,
+        clean_type,
+        Some(pages),
+        clean_days,
+        None,
+    ))
+}
+
+#[tauri::command]
+pub fn create_reading_goal(
+    app: AppHandle,
+    input: CreateReadingGoalInput,
+) -> Result<ReadingGoal, AppError> {
+    let (book_path, title, goal_type, daily_pages, days_of_week, deadline) =
+        sanitize_reading_goal_fields(
+            input.book_path,
+            input.title,
+            input.goal_type,
+            input.daily_pages,
+            input.days_of_week,
+            input.deadline,
+        )?;
+
+    let mut store = storage::load_store(&app)?;
+    let goal = ReadingGoal {
+        id: Uuid::new_v4().to_string(),
+        book_path,
+        title,
+        goal_type,
+        daily_pages,
+        days_of_week,
+        deadline,
+        archived: false,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    store.reading_goals.push(goal.clone());
+    storage::save_store(&app, &store)?;
+    Ok(goal)
+}
+
+#[tauri::command]
+pub fn update_reading_goal(app: AppHandle, goal: ReadingGoal) -> Result<ReadingGoal, AppError> {
+    let (book_path, title, goal_type, daily_pages, days_of_week, deadline) =
+        sanitize_reading_goal_fields(
+            goal.book_path,
+            goal.title,
+            goal.goal_type,
+            goal.daily_pages,
+            goal.days_of_week,
+            goal.deadline,
+        )?;
+
+    let mut store = storage::load_store(&app)?;
+    let slot = store
+        .reading_goals
+        .iter_mut()
+        .find(|g| g.id == goal.id)
+        .ok_or_else(|| AppError::Validation("Meta de leitura não encontrada.".to_string()))?;
+
+    slot.book_path = book_path;
+    slot.title = title;
+    slot.goal_type = goal_type;
+    slot.daily_pages = daily_pages;
+    slot.days_of_week = days_of_week;
+    slot.deadline = deadline;
+    slot.archived = goal.archived;
+
+    let updated = slot.clone();
+    storage::save_store(&app, &store)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn delete_reading_goal(app: AppHandle, id: String) -> Result<(), AppError> {
+    let mut store = storage::load_store(&app)?;
+    store.reading_goals.retain(|g| g.id != id);
+    storage::save_store(&app, &store)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn parse_long_text(
     app: AppHandle,
@@ -932,9 +1222,21 @@ mod tests {
         parsed.normalize_statuses();
         assert!(parsed.habits.is_empty());
         assert!(parsed.daily_order.is_empty());
+        assert!(parsed.reading_goals.is_empty());
         assert_eq!(parsed.tasks[0].sort_order, 0);
         assert_eq!(parsed.tasks[0].focused_minutes, 0);
         assert_eq!(parsed.tasks[0].status, "todo");
         assert_eq!(parsed.tasks[1].status, "done");
+        assert!(parsed.tasks[0].book_goal_type.is_none());
+        assert!(parsed.tasks[0].book_days_of_week.is_empty());
+    }
+
+    #[test]
+    fn computes_next_occurrence_for_custom_reading_weekdays() {
+        // Sexta 2026-12-11 com dias Seg(0), Qua(2), Sex(4) -> avança para Segunda 2026-12-14
+        assert_eq!(
+            compute_next_occurrence_for_weekdays(d(2026, 12, 11), &[0, 2, 4]),
+            d(2026, 12, 14)
+        );
     }
 }

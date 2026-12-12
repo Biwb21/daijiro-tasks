@@ -18,6 +18,8 @@ export type PomodoroTarget =
       dateISO: string;
       targetMinutes: number;
       loggedBefore: number;
+      isReadingHabit?: boolean;
+      bookPath?: string | null;
     }
   | {
       kind: "task";

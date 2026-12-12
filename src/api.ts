@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  BluePagesSync,
   CreateHabitInput,
   CreateProjectInput,
   CreateTaskInput,
@@ -165,6 +166,22 @@ export type SoundKind =
 
 export async function playSoundNative(kind: SoundKind): Promise<void> {
   return invoke<void>("play_sound", { kind });
+}
+
+export async function getReadingProgress(): Promise<BluePagesSync> {
+  return invoke<BluePagesSync>("get_reading_progress");
+}
+
+export async function openInBluePages(
+  filePath: string,
+  page?: number | null,
+  customBinary?: string | null
+): Promise<void> {
+  return invoke<void>("open_in_blue_pages", {
+    filePath,
+    page: page ?? null,
+    customBinary: customBinary ?? null,
+  });
 }
 
 export async function parseLongText(

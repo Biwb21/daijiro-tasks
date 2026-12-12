@@ -37,6 +37,18 @@ pub struct Task {
     pub sort_order: i32,
     #[serde(default)]
     pub focused_minutes: u32,
+    #[serde(default)]
+    pub book_path: Option<String>,
+    #[serde(default)]
+    pub book_auto_complete: bool,
+    #[serde(default)]
+    pub book_goal_type: Option<String>, // "pages" | "deadline"
+    #[serde(default)]
+    pub book_pages_target: Option<u32>,
+    #[serde(default)]
+    pub book_deadline: Option<String>, // YYYY-MM-DD
+    #[serde(default)]
+    pub book_days_of_week: Vec<u8>, // 0 = Seg .. 6 = Dom
     pub created_at: String,
 }
 
@@ -70,7 +82,43 @@ pub struct Habit {
     pub logs: HashMap<String, f64>, // "YYYY-MM-DD" -> valor do dia
     #[serde(default)]
     pub sort_order: i32,
+    #[serde(default)]
+    pub book_sync_mode: Option<String>, // "any" | "book"
+    #[serde(default)]
+    pub book_path: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadingGoal {
+    pub id: String,
+    pub book_path: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub goal_type: String, // "daily" | "deadline"
+    #[serde(default)]
+    pub daily_pages: Option<u32>,
+    #[serde(default)]
+    pub days_of_week: Vec<u8>, // 0 = Seg .. 6 = Dom
+    #[serde(default)]
+    pub deadline: Option<String>, // YYYY-MM-DD
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateReadingGoalInput {
+    pub book_path: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub goal_type: String,
+    #[serde(default)]
+    pub daily_pages: Option<u32>,
+    #[serde(default)]
+    pub days_of_week: Vec<u8>,
+    #[serde(default)]
+    pub deadline: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -83,6 +131,8 @@ pub struct Store {
     pub habits: Vec<Habit>,
     #[serde(default)]
     pub daily_order: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub reading_goals: Vec<ReadingGoal>,
 }
 
 pub fn normalize_task_status(raw: &str, completed: bool) -> String {
@@ -121,6 +171,10 @@ pub struct CreateHabitInput {
     pub unit: Option<String>,
     #[serde(default)]
     pub reminder_time: Option<String>,
+    #[serde(default)]
+    pub book_sync_mode: Option<String>,
+    #[serde(default)]
+    pub book_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -142,6 +196,18 @@ pub struct CreateTaskInput {
     pub status: Option<String>,
     #[serde(default)]
     pub subtasks: Vec<String>,
+    #[serde(default)]
+    pub book_path: Option<String>,
+    #[serde(default)]
+    pub book_auto_complete: bool,
+    #[serde(default)]
+    pub book_goal_type: Option<String>,
+    #[serde(default)]
+    pub book_pages_target: Option<u32>,
+    #[serde(default)]
+    pub book_deadline: Option<String>,
+    #[serde(default)]
+    pub book_days_of_week: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -261,6 +327,8 @@ pub struct AppConfig {
     pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
+    #[serde(default)]
+    pub blue_pages_binary: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -277,6 +345,7 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             start_minimized: false,
             sound_enabled: true,
+            blue_pages_binary: None,
         }
     }
 }
