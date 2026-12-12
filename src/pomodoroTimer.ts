@@ -18,8 +18,6 @@ export type PomodoroTarget =
       dateISO: string;
       targetMinutes: number;
       loggedBefore: number;
-      isReadingHabit?: boolean;
-      bookPath?: string | null;
     }
   | {
       kind: "task";
@@ -27,6 +25,13 @@ export type PomodoroTarget =
       title: string;
       color: string;
       focusedBefore: number;
+    }
+  | {
+      kind: "reading";
+      id: string;
+      title: string;
+      color: string;
+      bookPath: string;
     }
   | {
       kind: "free";

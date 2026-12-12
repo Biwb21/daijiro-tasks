@@ -118,11 +118,35 @@ export interface BluePagesSync {
   books: Record<string, BluePagesBook>;
 }
 
+export type ReadingGoalType = "daily" | "deadline";
+
+export interface ReadingGoal {
+  id: string;
+  book_path: string;
+  title: string | null;
+  goal_type: ReadingGoalType;
+  daily_pages: number | null;
+  days_of_week: number[]; // 0 = Seg .. 6 = Dom
+  deadline: string | null; // YYYY-MM-DD
+  archived: boolean;
+  created_at: string;
+}
+
+export interface CreateReadingGoalInput {
+  book_path: string;
+  title?: string | null;
+  goal_type: ReadingGoalType;
+  daily_pages?: number | null;
+  days_of_week?: number[];
+  deadline?: string | null;
+}
+
 export interface Store {
   projects: Project[];
   tasks: Task[];
   habits: Habit[];
   daily_order?: Record<string, string[]>;
+  reading_goals?: ReadingGoal[];
 }
 
 export interface CreateTaskInput {

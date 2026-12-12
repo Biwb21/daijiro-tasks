@@ -4,11 +4,13 @@ import type {
   BluePagesSync,
   CreateHabitInput,
   CreateProjectInput,
+  CreateReadingGoalInput,
   CreateTaskInput,
   Habit,
   ImportMode,
   ParsedLongText,
   Project,
+  ReadingGoal,
   Store,
   Task,
   ToggleTaskResult,
@@ -91,6 +93,22 @@ export async function logHabit(
   value: number
 ): Promise<Habit> {
   return invoke<Habit>("log_habit", { habitId, date, value });
+}
+
+export async function createReadingGoal(
+  input: CreateReadingGoalInput
+): Promise<ReadingGoal> {
+  return invoke<ReadingGoal>("create_reading_goal", { input });
+}
+
+export async function updateReadingGoal(
+  goal: ReadingGoal
+): Promise<ReadingGoal> {
+  return invoke<ReadingGoal>("update_reading_goal", { goal });
+}
+
+export async function deleteReadingGoal(id: string): Promise<void> {
+  return invoke<void>("delete_reading_goal", { id });
 }
 
 export async function reorderDailyItems(

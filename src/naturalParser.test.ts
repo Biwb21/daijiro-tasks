@@ -36,15 +36,16 @@ import {
 } from "./calendarUtils.ts";
 import {
   computeHabitPagesFromSync,
-  computeHabitReadingStatus,
-  computeTaskReadingStatus,
   formatBookProgressLabel,
   getBookProgressForPath,
-  getPagesReadToday,
-  isBookCompleted,
   shouldAutoCompleteTaskFromBook,
 } from "./bluePagesSync.ts";
-import type { BluePagesSync, Habit, Task } from "./types.ts";
+import {
+  computeReadingGoalStatus,
+  formatReadingPercentPtBr,
+  getReadingBookTitle,
+} from "./readingGoals.ts";
+import type { BluePagesSync, Habit, ReadingGoal, Task } from "./types.ts";
 
 // Data de referência fixa: Domingo, 6 de dezembro de 2026 às 10:00
 const REF_DATE = new Date(2026, 11, 6, 10, 0, 0);
@@ -703,7 +704,7 @@ describe("bluePagesSync (Integração Blue Pages)", () => {
   });
 });
 
-describe("bluePagesSync (Metas em Tarefas e Hábitos de Leitura)", () => {
+describe("readingGoals (Seção Leituras)", () => {
   const sync: BluePagesSync = {
     version: 1,
     updated_at: "2026-12-12T15:00:00Z",
@@ -743,160 +744,107 @@ describe("bluePagesSync (Metas em Tarefas e Hábitos de Leitura)", () => {
     },
   };
 
-  it("calcula meta por quantidade em tarefa, auto-conclusão ao bater páginas e virada de dia", () => {
-    const partial = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/duna.epub",
-        book_auto_complete: true,
-        book_goal_type: "pages",
-        book_pages_target: 15,
-        book_deadline: null,
-      },
-      sync,
-      "2026-12-12"
-    );
-    assert.ok(partial);
-    assert.equal(partial.pagesReadToday, 12);
-    assert.equal(partial.todayTarget, 15);
-    assert.equal(partial.todayGoalMet, false);
-    assert.equal(partial.shouldAutoComplete, false);
-    assert.equal(partial.totalProgressLabel, "pág. 42 / 250 — 16,8%");
+  const todayISO = "2026-12-12"; // Sábado -> Mon=0..Sat=5
 
-    // Atingiu a meta (12 >= 12) -> auto-conclui
-    const met = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/duna.epub",
-        book_auto_complete: true,
-        book_goal_type: "pages",
-        book_pages_target: 12,
-        book_deadline: null,
-      },
-      sync,
-      "2026-12-12"
+  it("formata porcentagem PT-BR e resolve título de fallback", () => {
+    assert.equal(formatReadingPercentPtBr(16.8), "16,8%");
+    assert.equal(
+      getReadingBookTitle(
+        {
+          book_path: "/livros/meu-livro.epub",
+          title: null,
+        },
+        null
+      ),
+      "meu-livro.epub"
     );
-    assert.ok(met);
-    assert.equal(met.todayGoalMet, true);
-    assert.equal(met.shouldAutoComplete, true);
-
-    // last_read_date diferente de hoje zera pages_read_today
-    const yesterdayBook = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/ontem.epub",
-        book_auto_complete: true,
-        book_goal_type: "pages",
-        book_pages_target: 15,
-        book_deadline: null,
-      },
-      sync,
-      "2026-12-12"
-    );
-    assert.ok(yesterdayBook);
-    assert.equal(yesterdayBook.pagesReadToday, 0);
-    assert.equal(yesterdayBook.todayGoalMet, false);
-    assert.equal(getPagesReadToday(sync.books["/livros/ontem.epub"], "2026-12-12"), 0);
   });
 
-  it("calcula meta por prazo em tarefa e trata total_pages zero, livro ausente e prazo vencido", () => {
-    // Duna: 250 - 42 = 208 restantes; prazo 2026-12-21 a partir de 2026-12-12 = 10 dias -> ceil(208/10) = 21
-    const dl = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/duna.epub",
-        book_auto_complete: true,
-        book_goal_type: "deadline",
-        book_pages_target: null,
-        book_deadline: "2026-12-21",
-      },
-      sync,
-      "2026-12-12"
-    );
-    assert.ok(dl);
+  it("calcula meta diária recorrente, dias personalizados e virada de dia", () => {
+    const dailyGoal: ReadingGoal = {
+      id: "g-daily",
+      book_path: "/livros/duna.epub",
+      title: null,
+      goal_type: "daily",
+      daily_pages: 12,
+      days_of_week: [5, 6], // Sáb e Dom
+      deadline: null,
+      archived: false,
+      created_at: "2026-12-01T00:00:00Z",
+    };
+    const st = computeReadingGoalStatus(dailyGoal, sync, todayISO);
+    assert.equal(st.scheduledToday, true);
+    assert.equal(st.pagesReadToday, 12);
+    assert.equal(st.todayTarget, 12);
+    assert.equal(st.todayGoalMet, true);
+    assert.equal(st.totalProgressLabel, "pág. 42 / 250 — 16,8%");
+
+    // Dia não agendado (apenas Seg..Sex)
+    const weekdayGoal: ReadingGoal = {
+      ...dailyGoal,
+      days_of_week: [0, 1, 2, 3, 4],
+    };
+    const offDay = computeReadingGoalStatus(weekdayGoal, sync, todayISO);
+    assert.equal(offDay.scheduledToday, false);
+    assert.equal(offDay.todayGoalMet, false);
+
+    // last_read_date diferente de hoje zera pages_read_today
+    const yesterdayGoal: ReadingGoal = {
+      ...dailyGoal,
+      book_path: "/livros/ontem.epub",
+      days_of_week: [0, 1, 2, 3, 4, 5, 6],
+    };
+    const yst = computeReadingGoalStatus(yesterdayGoal, sync, todayISO);
+    assert.equal(yst.pagesReadToday, 0);
+    assert.equal(yst.todayGoalMet, false);
+  });
+
+  it("calcula meta por prazo, trata prazo vencido, total_pages zero e conclusão 100%", () => {
+    // Duna: 250 - 42 = 208; 2026-12-12 até 2026-12-21 = 10 dias -> ceil(208/10) = 21
+    const deadlineGoal: ReadingGoal = {
+      id: "g-dl",
+      book_path: "/livros/duna.epub",
+      title: null,
+      goal_type: "deadline",
+      daily_pages: null,
+      days_of_week: [],
+      deadline: "2026-12-21",
+      archived: false,
+      created_at: "2026-12-01T00:00:00Z",
+    };
+    const dl = computeReadingGoalStatus(deadlineGoal, sync, todayISO);
     assert.equal(dl.remainingPages, 208);
     assert.equal(dl.daysRemaining, 10);
     assert.equal(dl.todayTarget, 21);
     assert.equal(dl.isOverdue, false);
 
-    // Prazo vencido: 2026-12-10 em relação a 2026-12-12
-    const overdue = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/duna.epub",
-        book_auto_complete: true,
-        book_goal_type: "deadline",
-        book_pages_target: null,
-        book_deadline: "2026-12-10",
-      },
+    // Prazo vencido
+    const overdue = computeReadingGoalStatus(
+      { ...deadlineGoal, deadline: "2026-12-10" },
       sync,
-      "2026-12-12"
+      todayISO
     );
-    assert.ok(overdue);
     assert.equal(overdue.isOverdue, true);
     assert.equal(overdue.overdueDays, 2);
     assert.equal(overdue.daysRemaining, 1);
     assert.equal(overdue.todayTarget, 208);
 
     // total_pages = 0 -> sem divisão por zero
-    const noTotal = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/sem-total.epub",
-        book_auto_complete: true,
-        book_goal_type: "deadline",
-        book_pages_target: null,
-        book_deadline: "2026-12-20",
-      },
+    const noTotal = computeReadingGoalStatus(
+      { ...deadlineGoal, book_path: "/livros/sem-total.epub" },
       sync,
-      "2026-12-12"
+      todayISO
     );
-    assert.ok(noTotal);
-    assert.equal(noTotal.hasTotalPages, false);
     assert.equal(noTotal.missingTotalForDeadline, true);
     assert.equal(noTotal.todayTarget, null);
     assert.equal(noTotal.remainingPages, null);
 
-    // Livro ainda inexistente no sync
-    const missing = computeTaskReadingStatus(
-      {
-        completed: false,
-        book_path: "/livros/nao-existe.epub",
-        book_auto_complete: true,
-        book_goal_type: "deadline",
-        book_pages_target: null,
-        book_deadline: "2026-12-20",
-      },
+    // current_page >= total_pages -> concluído
+    const done = computeReadingGoalStatus(
+      { ...deadlineGoal, book_path: "/livros/concluido-pags.epub" },
       sync,
-      "2026-12-12"
+      todayISO
     );
-    assert.ok(missing);
-    assert.equal(missing.missingTotalForDeadline, true);
-    assert.equal(missing.todayTarget, null);
-  });
-
-  it("calcula progresso e conclusão de hábitos no modo 'any' e livro específico ('book')", () => {
-    assert.equal(isBookCompleted(sync.books["/livros/concluido-pags.epub"]), true);
-
-    const anyHabit = computeHabitReadingStatus(
-      { book_sync_mode: "any", book_path: null, target: 25 },
-      sync,
-      "2026-12-12"
-    );
-    assert.ok(anyHabit);
-    // Duna (12) + Sem Total (5) + Finalizado (10) = 27 págs hoje ("Ontem" tem data 11/12 e não entra)
-    assert.equal(anyHabit.pagesReadToday, 27);
-    assert.equal(anyHabit.todayTarget, 25);
-    assert.equal(anyHabit.todayGoalMet, true);
-
-    const bookHabit = computeHabitReadingStatus(
-      { book_sync_mode: "book", book_path: "/livros/concluido-pags.epub", target: 30 },
-      sync,
-      "2026-12-12"
-    );
-    assert.ok(bookHabit);
-    assert.equal(bookHabit.completed, true);
-    assert.equal(bookHabit.todayGoalMet, true);
-    assert.equal(bookHabit.totalProgressLabel, "pág. 180 / 180 — 99,5%");
+    assert.equal(done.completed, true);
   });
 });
