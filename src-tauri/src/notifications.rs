@@ -179,6 +179,9 @@ fn process_due_reminders(app: &AppHandle, notified_keys: &mut HashSet<String>) {
             let title = format!("Hábito: {}", habit.name);
             let body = format_habit_reminder_body(habit, logged);
             send_native_notification(&title, &body);
+            if config.sound_enabled {
+                crate::audio::play("reminder");
+            }
             let _ = app.emit(
                 "reminder-triggered",
                 ReminderEventPayload {
@@ -238,6 +241,9 @@ fn process_due_reminders(app: &AppHandle, notified_keys: &mut HashSet<String>) {
             };
 
             send_native_notification(&title, &body);
+            if config.sound_enabled {
+                crate::audio::play("reminder");
+            }
             let _ = app.emit(
                 "reminder-triggered",
                 ReminderEventPayload {

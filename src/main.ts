@@ -19,6 +19,7 @@ import {
   logHabit,
   moveTaskStatus,
   parseLongText,
+  playSoundNative,
   reorderDailyItems,
   reorderHabits,
   reorderTasks,
@@ -26,6 +27,7 @@ import {
   saveConfig,
   sendSystemNotificationNative,
   setAutostartEnabled,
+  type SoundKind,
   testConnection,
   testSystemNotification,
   toggleTask,
@@ -92,8 +94,7 @@ import {
   createPomodoroController,
   detectDurationMinutesFromTitle,
   formatClockMMSS,
-  playChime8Bit,
-  playPurr8Bit,
+  playWebAudioFallback,
   resolveDaijiroStatus,
   type PomodoroSnapshot,
 } from "./pomodoroTimer";
@@ -247,6 +248,7 @@ const DEFAULT_CONFIG: AppConfig = {
   task_reminder_lead_minutes: 0,
   minimize_to_tray: true,
   start_minimized: false,
+  sound_enabled: true,
 };
 
 function loadSavedFontSize(): number {
@@ -468,7 +470,7 @@ function getOrCreateTopPomodoroLine(): HTMLDivElement {
     el.id = "top-pomodoro-line";
     el.className = "top-pomo-line";
     el.setAttribute("aria-hidden", "true");
-    el.innerHTML = `<div class="top-pomo-fill"></div>`;
+    el.innerHTML = `<div class="top-pomo-fill"><span class="top-pomo-shimmer"></span></div>`;
     document.body.appendChild(el);
   }
   return el;
@@ -481,6 +483,8 @@ function updateTopPomodoroLine(snap: PomodoroSnapshot): void {
   const isPaused = snap.phase === "paused" || snap.phase === "break_paused";
   const isCompleted = snap.phase === "completed";
   const isBreak = snap.phase === "break_running" || snap.phase === "break_paused";
+  const isHabitFocus =
+    !isBreak && snap.target?.kind === "habit" && Boolean(snap.target.color);
 
   line.classList.toggle("visible", visible);
   line.classList.toggle("paused", visible && isPaused);
@@ -488,20 +492,38 @@ function updateTopPomodoroLine(snap: PomodoroSnapshot): void {
   line.classList.toggle("break", visible && isBreak);
 
   if (!visible) {
-    if (fill) fill.style.transform = "translate3d(-100%, 0, 0)";
+    if (fill) {
+      fill.style.width = "0%";
+      fill.classList.add("empty");
+    }
     return;
   }
 
-  const color = isBreak
-    ? "#7ec2aa"
-    : isCompleted
-      ? "#e2dfd5"
-      : (snap.target?.color || "#e2dfd5");
-  line.style.color = color;
+  let liquidBg =
+    "linear-gradient(90deg, rgba(186, 154, 96, 0.35) 0%, rgba(212, 184, 128, 0.78) 65%, #e2d8bd 100%)";
+  let liquidTip = "#e2d8bd";
+  let liquidGlow = "rgba(212, 184, 128, 0.22)";
+
+  if (isBreak) {
+    liquidBg =
+      "linear-gradient(90deg, rgba(96, 165, 142, 0.32) 0%, rgba(126, 194, 170, 0.82) 70%, #9fd8c4 100%)";
+    liquidTip = "#9fd8c4";
+    liquidGlow = "rgba(126, 194, 170, 0.22)";
+  } else if (isHabitFocus && snap.target) {
+    const c = snap.target.color;
+    liquidBg = `linear-gradient(90deg, ${hexToRgba(c, 0.35)} 0%, ${hexToRgba(c, 0.78)} 65%, ${hexToRgba(c, 0.95)} 100%)`;
+    liquidTip = c;
+    liquidGlow = hexToRgba(c, 0.24);
+  }
+
+  line.style.setProperty("--liquid-bg", liquidBg);
+  line.style.setProperty("--liquid-tip", liquidTip);
+  line.style.setProperty("--liquid-glow", liquidGlow);
 
   const ratio = getPomodoroProgressRatio(snap);
   if (fill) {
-    fill.style.transform = `translate3d(${(ratio - 1) * 100}%, 0, 0)`;
+    fill.classList.toggle("empty", ratio <= 0.002);
+    fill.style.width = `${(ratio * 100).toFixed(3)}%`;
   }
 }
 
@@ -725,6 +747,15 @@ async function persistPomodoroFocusMinutes(
   }
 }
 
+let configLoaded = false;
+
+function playAppSound(kind: SoundKind): void {
+  if (pomodoro.getSnapshot().muted) return;
+  void playSoundNative(kind).catch(() => {
+    playWebAudioFallback(kind);
+  });
+}
+
 const pomodoro = createPomodoroController({
   initialMuted: window.localStorage.getItem("daijiro_pomo_muted") === "1",
   onTick(snap) {
@@ -732,6 +763,13 @@ const pomodoro = createPomodoroController({
   },
   onStateChange(snap) {
     window.localStorage.setItem("daijiro_pomo_muted", snap.muted ? "1" : "0");
+    if (configLoaded && state.config.sound_enabled !== !snap.muted) {
+      state.config.sound_enabled = !snap.muted;
+      if (state.settingsOpen) {
+        state.draftConfig.sound_enabled = !snap.muted;
+      }
+      void saveConfig(state.config).catch(() => {});
+    }
     syncPomodoroTicker(snap);
     syncWindowTitle(snap);
     updateTopPomodoroLine(snap);
@@ -739,7 +777,7 @@ const pomodoro = createPomodoroController({
     updateDaijiroFooterDOM(snap);
   },
   onFocusComplete(snap, savedMinutes) {
-    if (!snap.muted) playChime8Bit("focus");
+    playAppSound("focus_complete");
     triggerDaijiroMood("happy", "Ciclo concluído! Daijiro aprova.", 3500, true);
     const targetName = snap.target?.title ?? "Sessão";
     sendSystemNotification(
@@ -748,8 +786,8 @@ const pomodoro = createPomodoroController({
     );
     void persistPomodoroFocusMinutes(snap, savedMinutes);
   },
-  onBreakComplete(snap) {
-    if (!snap.muted) playChime8Bit("break");
+  onBreakComplete(_snap) {
+    playAppSound("break_complete");
     showToast("Pausa concluída! Pronto para focar.", "info");
     sendSystemNotification(
       "Daijiro Tasks · Pausa concluída",
@@ -2103,6 +2141,7 @@ async function handleMoveKanbanCard(
   }
 
   if (toStatus === "done" && fromStatus !== "done") {
+    playAppSound("task_done");
     triggerDaijiroMood("happy", "Boa! Mais uma concluída.", 3500, true);
   }
   render();
@@ -2140,6 +2179,7 @@ async function handleToggleTask(id: string): Promise<void> {
       );
     }
     if (!wasCompleted) {
+      playAppSound("task_done");
       triggerDaijiroMood("happy", "Boa! Mais uma concluída.", 3500, true);
     }
     lastToggledTaskId = id;
@@ -2361,6 +2401,7 @@ async function handleLogHabit(
       renderReminderToast();
     }
     if (!wasDone && dateISO === getTodayISO() && isHabitCompletedOn(updated, dateISO)) {
+      playAppSound("task_done");
       triggerDaijiroMood("happy", "Boa! Meta de hábito concluída.", 3500, true);
     }
     render();
@@ -2572,6 +2613,7 @@ async function handleSaveSettings(): Promise<void> {
   state.isSavingConfig = true;
   render();
   try {
+    state.draftConfig.sound_enabled = !pomodoro.getSnapshot().muted;
     await saveConfig(state.draftConfig);
     state.config = structuredClone(state.draftConfig);
 
@@ -5696,7 +5738,7 @@ function bindEvents(): void {
     ?.addEventListener("click", () => {
       const snap = pomodoro.getSnapshot();
       if (snap.phase === "idle") {
-        if (!snap.muted) playPurr8Bit();
+        playAppSound("pet");
         triggerDaijiroMood("happy", "Daijiro ronronou! (=^･ω･^=)", 2500, true);
       } else if (snap.phase !== "configuring") {
         pomodoro.setExpanded(!snap.expanded);
@@ -7128,6 +7170,8 @@ async function bootstrap(): Promise<void> {
       ...structuredClone(DEFAULT_CONFIG),
       ...config,
     };
+    configLoaded = true;
+    pomodoro.setMuted(!state.config.sound_enabled);
     state.autostartEnabled = autostart;
     state.trayAvailable = trayOk;
     state.store = {

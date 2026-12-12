@@ -155,4 +155,5 @@ export interface AppConfig {
   task_reminder_lead_minutes: number;
   minimize_to_tray: boolean;
   start_minimized: boolean;
+  sound_enabled: boolean;
 }

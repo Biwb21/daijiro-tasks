@@ -259,6 +259,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -274,6 +276,7 @@ impl Default for AppConfig {
             task_reminder_lead_minutes: 0,
             minimize_to_tray: true,
             start_minimized: false,
+            sound_enabled: true,
         }
     }
 }

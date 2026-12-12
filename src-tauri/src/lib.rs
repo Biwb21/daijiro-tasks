@@ -2,6 +2,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 
+mod audio;
 mod commands;
 mod error;
 mod llm;
@@ -174,6 +175,7 @@ pub fn run() {
             commands::reschedule_task,
             commands::add_task_focus_minutes,
             commands::parse_long_text,
+            audio::play_sound,
             notifications::send_system_notification,
             notifications::test_system_notification,
         ])

@@ -158,6 +158,7 @@ export interface PomodoroController {
   cancel: () => void;
   setExpanded: (expanded: boolean) => void;
   toggleMute: () => void;
+  setMuted: (muted: boolean) => void;
   tick: () => void;
 }
 
@@ -474,6 +475,12 @@ export function createPomodoroController(
       emitState();
     },
 
+    setMuted(nextMuted: boolean): void {
+      if (muted === nextMuted) return;
+      muted = nextMuted;
+      emitState();
+    },
+
     tick(): void {
       if (phase !== "running" && phase !== "break_running") return;
       const now = nowFn();
@@ -502,6 +509,77 @@ export function createPomodoroController(
       }
     },
   };
+}
+
+export type WebAudioSoundKind =
+  | "focus_complete"
+  | "break_complete"
+  | "task_done"
+  | "pet"
+  | "reminder";
+
+/**
+ * Fallback Web Audio API para execuções fora do Tauri (ex: Vite no navegador).
+ */
+export function playWebAudioFallback(kind: WebAudioSoundKind): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    const notes: { freq: number; delay: number; dur: number; gain: number }[] =
+      kind === "focus_complete"
+        ? [
+            { freq: 523.25, delay: 0.02, dur: 0.14, gain: 0.07 },
+            { freq: 659.25, delay: 0.15, dur: 0.14, gain: 0.075 },
+            { freq: 783.99, delay: 0.28, dur: 0.18, gain: 0.08 },
+          ]
+        : kind === "break_complete"
+          ? [
+              { freq: 783.99, delay: 0.02, dur: 0.14, gain: 0.065 },
+              { freq: 659.25, delay: 0.16, dur: 0.18, gain: 0.06 },
+            ]
+          : kind === "task_done"
+            ? [
+                { freq: 659.25, delay: 0.01, dur: 0.09, gain: 0.065 },
+                { freq: 880.0, delay: 0.1, dur: 0.12, gain: 0.07 },
+              ]
+            : kind === "pet"
+              ? [
+                  { freq: 587.33, delay: 0.01, dur: 0.09, gain: 0.045 },
+                  { freq: 783.99, delay: 0.09, dur: 0.11, gain: 0.05 },
+                ]
+              : [
+                  { freq: 659.25, delay: 0.02, dur: 0.11, gain: 0.06 },
+                  { freq: 659.25, delay: 0.16, dur: 0.13, gain: 0.065 },
+                ];
+
+    const base = ctx.currentTime;
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = base + n.delay;
+      const end = start + n.dur;
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(n.freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(n.gain, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, end);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(end + 0.02);
+    }
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 850);
+  } catch {
+    // Silencioso caso Web Audio esteja indisponível
+  }
 }
 
 /**

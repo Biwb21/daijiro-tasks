@@ -3547,18 +3547,25 @@ body.dnd-active [data-dnd-container] > .dnd-item {
   margin-top: 6px;
 }
 
-/* Top 8-bit Segmented Progress Line */
+/* Top Liquid Filling Progress Line */
 .top-pomo-line {
   position: fixed;
   top: 0;
   left: 0;
   width: 100%;
-  height: 4px;
+  height: 5px;
   z-index: 9999;
   pointer-events: none;
-  overflow: hidden;
-  background-color: rgba(255, 255, 255, 0.05);
-  color: var(--btn-primary-bg);
+  overflow: visible;
+  background-color: rgba(255, 255, 255, 0.04);
+  --liquid-bg: linear-gradient(
+    90deg,
+    rgba(186, 154, 96, 0.35) 0%,
+    rgba(212, 184, 128, 0.78) 65%,
+    #e2d8bd 100%
+  );
+  --liquid-tip: #e2d8bd;
+  --liquid-glow: rgba(212, 184, 128, 0.22);
   opacity: 0;
   transition: opacity 180ms ease;
 }
@@ -3569,44 +3576,92 @@ body.dnd-active [data-dnd-container] > .dnd-item {
 
 .top-pomo-line.visible.paused {
   opacity: 0.45;
-  animation: top-pomo-pause-pulse 2s ease-in-out infinite;
 }
 
-@keyframes top-pomo-pause-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 0.55;
-  }
-}
-
-.top-pomo-line.visible.completed {
-  animation: top-pomo-complete-glow 650ms ease;
-}
-
-@keyframes top-pomo-complete-glow {
-  0% {
-    box-shadow: 0 0 12px rgba(226, 223, 213, 0.7);
-  }
-  100% {
-    box-shadow: 0 0 0 rgba(226, 223, 213, 0);
-  }
+.top-pomo-line.visible.paused .top-pomo-shimmer::before {
+  animation-play-state: paused;
 }
 
 .top-pomo-fill {
-  width: 100%;
+  position: relative;
   height: 100%;
-  background-image: repeating-linear-gradient(
+  width: 0%;
+  border-radius: 0 999px 999px 0;
+  background: var(--liquid-bg);
+  box-shadow: 0 1px 6px var(--liquid-glow);
+  will-change: width;
+  transition: width 0.95s linear;
+}
+
+.top-pomo-fill::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--liquid-tip);
+  box-shadow: 0 0 10px var(--liquid-tip);
+  opacity: 0.95;
+  transition: opacity 140ms ease;
+}
+
+.top-pomo-fill.empty::after {
+  opacity: 0;
+}
+
+.top-pomo-shimmer {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.top-pomo-shimmer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 55%;
+  background: linear-gradient(
     90deg,
-    currentColor 0 8px,
-    transparent 8px 10px
+    transparent,
+    rgba(255, 255, 255, 0.28),
+    transparent
   );
-  image-rendering: pixelated;
   will-change: transform;
-  transform: translate3d(-100%, 0, 0);
-  transition: transform 240ms linear;
+  animation: top-liquid-shimmer 2.8s ease-in-out infinite;
+}
+
+@keyframes top-liquid-shimmer {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
+.top-pomo-line.visible.completed .top-pomo-fill {
+  animation: top-liquid-complete 1.5s ease 1;
+}
+
+@keyframes top-liquid-complete {
+  0% {
+    filter: brightness(1);
+    box-shadow: 0 1px 6px var(--liquid-glow);
+  }
+  45% {
+    filter: brightness(1.18);
+    box-shadow: 0 1px 12px var(--liquid-tip);
+  }
+  100% {
+    filter: brightness(1);
+    box-shadow: 0 1px 6px var(--liquid-glow);
+  }
 }
 
 /* =========================================================
@@ -4749,7 +4804,8 @@ body.dnd-active [data-dnd-container] > .dnd-item {
   .daijiro-zzz,
   .daijiro-eye-blink,
   .top-pomo-line.visible.paused,
-  .top-pomo-line.visible.completed {
+  .top-pomo-line.visible.completed .top-pomo-fill,
+  .top-pomo-shimmer::before {
     animation: none !important;
   }
 }

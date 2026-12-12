@@ -156,6 +156,17 @@ export async function isTrayAvailable(): Promise<boolean> {
   return invoke<boolean>("is_tray_available");
 }
 
+export type SoundKind =
+  | "focus_complete"
+  | "break_complete"
+  | "task_done"
+  | "pet"
+  | "reminder";
+
+export async function playSoundNative(kind: SoundKind): Promise<void> {
+  return invoke<void>("play_sound", { kind });
+}
+
 export async function parseLongText(
   texto: string,
   modo: ImportMode,

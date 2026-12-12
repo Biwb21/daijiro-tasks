@@ -1,6 +1,6 @@
 [package]
 name = "daijiro-tasks"
-version = "0.4.0"
+version = "0.5.0"
 license = "GPL-3.0-only"
 description = "Gerenciador minimalista de tarefas e hábitos em linguagem natural para Linux"
 authors = ["Daijiro Tasks"]
@@ -18,6 +18,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 notify-rust = { version = "4", default-features = false, features = ["z"] }
+rodio = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

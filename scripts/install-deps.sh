@@ -34,7 +34,9 @@ if command -v apt-get >/dev/null 2>&1; then
       libssl-dev \
       libayatana-appindicator3-dev \
       librsvg2-dev \
-      patchelf
+      patchelf \
+      libasound2-dev \
+      pkg-config
   fi
 elif command -v pacman >/dev/null 2>&1; then
   echo "Sistema detectado: Arch Linux / CachyOS / Manjaro / EndeavourOS (pacman)"
@@ -50,7 +52,8 @@ elif command -v pacman >/dev/null 2>&1; then
       file \
       openssl \
       librsvg \
-      patchelf
+      patchelf \
+      alsa-lib
   fi
 elif command -v dnf >/dev/null 2>&1; then
   echo "Sistema detectado: Fedora / Nobara (dnf)"
@@ -66,6 +69,7 @@ elif command -v dnf >/dev/null 2>&1; then
       file \
       librsvg2-devel \
       patchelf \
+      alsa-lib-devel \
       @development-tools
   fi
 elif command -v zypper >/dev/null 2>&1; then
@@ -79,6 +83,7 @@ elif command -v zypper >/dev/null 2>&1; then
       libopenssl-devel \
       librsvg-devel \
       patchelf \
+      alsa-devel \
       gcc \
       gcc-c++ \
       make \
