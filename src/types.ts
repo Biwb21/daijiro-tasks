@@ -148,4 +148,11 @@ export interface AppConfig {
   provider: ProviderKind;
   gemini: GeminiConfig;
   ollama: OllamaConfig;
+  notifications_enabled: boolean;
+  notify_habits: boolean;
+  notify_tasks: boolean;
+  notify_pomodoro: boolean;
+  task_reminder_lead_minutes: number;
+  minimize_to_tray: boolean;
+  start_minimized: boolean;
 }

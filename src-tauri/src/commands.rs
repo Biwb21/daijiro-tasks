@@ -31,6 +31,31 @@ pub fn save_config(app: AppHandle, config: AppConfig) -> Result<(), AppError> {
 }
 
 #[tauri::command]
+pub fn get_autostart_enabled(app: AppHandle) -> Result<bool, AppError> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| AppError::Storage(format!("Falha ao consultar autostart: {e}")))
+}
+
+#[tauri::command]
+pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, AppError> {
+    use tauri_plugin_autostart::ManagerExt;
+    if enabled {
+        app.autolaunch()
+            .enable()
+            .map_err(|e| AppError::Storage(format!("Falha ao ativar autostart: {e}")))?;
+    } else {
+        app.autolaunch()
+            .disable()
+            .map_err(|e| AppError::Storage(format!("Falha ao desativar autostart: {e}")))?;
+    }
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| AppError::Storage(format!("Falha ao consultar autostart: {e}")))
+}
+
+#[tauri::command]
 pub async fn test_connection(config: AppConfig) -> Result<String, AppError> {
     let provider = llm::create_provider(&config)?;
     provider.test_connection().await

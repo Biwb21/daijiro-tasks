@@ -1,10 +1,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
 
 use crate::error::AppError;
 use crate::models::{AppConfig, Store};
+
+pub struct AppRuntimeState {
+    pub config: Mutex<AppConfig>,
+    pub store: Mutex<Store>,
+}
+
+impl AppRuntimeState {
+    pub fn new(config: AppConfig, store: Store) -> Self {
+        Self {
+            config: Mutex::new(config),
+            store: Mutex::new(store),
+        }
+    }
+}
 
 fn app_data_root(app: &AppHandle) -> Result<PathBuf, AppError> {
     let dir = app
@@ -48,7 +63,13 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), AppError> 
     let path = config_path(app)?;
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|e| AppError::Storage(format!("Falha ao serializar config.json: {e}")))?;
-    write_atomic(&path, &bytes)
+    write_atomic(&path, &bytes)?;
+    if let Some(rt) = app.try_state::<AppRuntimeState>() {
+        if let Ok(mut guard) = rt.config.lock() {
+            *guard = config.clone();
+        }
+    }
+    Ok(())
 }
 
 pub fn load_store(app: &AppHandle) -> Result<Store, AppError> {
@@ -68,5 +89,11 @@ pub fn save_store(app: &AppHandle, store: &Store) -> Result<(), AppError> {
     let path = store_path(app)?;
     let bytes = serde_json::to_vec_pretty(store)
         .map_err(|e| AppError::Storage(format!("Falha ao serializar store.json: {e}")))?;
-    write_atomic(&path, &bytes)
+    write_atomic(&path, &bytes)?;
+    if let Some(rt) = app.try_state::<AppRuntimeState>() {
+        if let Ok(mut guard) = rt.store.lock() {
+            *guard = store.clone();
+        }
+    }
+    Ok(())
 }

@@ -133,6 +133,29 @@ export async function rescheduleTask(
   return invoke<Task>("reschedule_task", { taskId, newDate });
 }
 
+export async function sendSystemNotificationNative(
+  title: string,
+  body: string
+): Promise<void> {
+  return invoke<void>("send_system_notification", { title, body });
+}
+
+export async function testSystemNotification(): Promise<void> {
+  return invoke<void>("test_system_notification");
+}
+
+export async function getAutostartEnabled(): Promise<boolean> {
+  return invoke<boolean>("get_autostart_enabled");
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_autostart_enabled", { enabled });
+}
+
+export async function isTrayAvailable(): Promise<boolean> {
+  return invoke<boolean>("is_tray_available");
+}
+
 export async function parseLongText(
   texto: string,
   modo: ImportMode,

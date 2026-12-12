@@ -1,6 +1,7 @@
 import "@fontsource/vt323/400.css";
 import "./styles.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import {
   addTaskFocusMinutes,
   clearCompletedTasks,
@@ -11,7 +12,9 @@ import {
   deleteHabit,
   deleteProject,
   deleteTask,
+  getAutostartEnabled,
   getStore,
+  isTrayAvailable,
   loadConfig,
   logHabit,
   moveTaskStatus,
@@ -21,7 +24,10 @@ import {
   reorderTasks,
   rescheduleTask,
   saveConfig,
+  sendSystemNotificationNative,
+  setAutostartEnabled,
   testConnection,
+  testSystemNotification,
   toggleTask,
   updateHabit,
   updateProject,
@@ -209,6 +215,10 @@ interface AppState {
   config: AppConfig;
   settingsOpen: boolean;
   draftConfig: AppConfig;
+  autostartEnabled: boolean;
+  draftAutostartEnabled: boolean;
+  trayAvailable: boolean;
+  testingNotification: boolean;
   showApiKey: boolean;
   isTesting: boolean;
   isSavingConfig: boolean;
@@ -230,6 +240,13 @@ const DEFAULT_CONFIG: AppConfig = {
     url: "http://localhost:11434/api/chat",
     model: "llama3.2",
   },
+  notifications_enabled: true,
+  notify_habits: true,
+  notify_tasks: true,
+  notify_pomodoro: true,
+  task_reminder_lead_minutes: 0,
+  minimize_to_tray: true,
+  start_minimized: false,
 };
 
 function loadSavedFontSize(): number {
@@ -318,6 +335,10 @@ const state: AppState = {
   config: structuredClone(DEFAULT_CONFIG),
   settingsOpen: false,
   draftConfig: structuredClone(DEFAULT_CONFIG),
+  autostartEnabled: false,
+  draftAutostartEnabled: false,
+  trayAvailable: true,
+  testingNotification: false,
   showApiKey: false,
   isTesting: false,
   isSavingConfig: false,
@@ -331,7 +352,6 @@ const state: AppState = {
 let toastTimer: number | null = null;
 let toastLeaveTimer: number | null = null;
 let lastToggledTaskId: string | null = null;
-const notifiedHabitKeys = new Set<string>();
 const appRoot = document.getElementById("app") as HTMLDivElement;
 
 function applyTypographyPrefs(): void {
@@ -554,20 +574,11 @@ function updateDaijiroFooterDOM(snap: PomodoroSnapshot): void {
   }
 }
 
-function requestNotificationPermissionIfNeeded(): void {
-  if ("Notification" in window && Notification.permission === "default") {
-    void Notification.requestPermission().catch(() => {});
-  }
-}
-
 function sendSystemNotification(title: string, body: string): void {
-  if ("Notification" in window && Notification.permission === "granted") {
-    try {
-      new Notification(title, { body });
-    } catch {
-      // Ignora ambientes Linux sem daemon de notificação ativo
-    }
+  if (!state.config.notifications_enabled || !state.config.notify_pomodoro) {
+    return;
   }
+  void sendSystemNotificationNative(title, body).catch(() => {});
 }
 
 function syncWindowTitle(snap: PomodoroSnapshot): void {
@@ -1565,7 +1576,6 @@ function bindPomodoroEvents(scope: HTMLElement): void {
   scope
     .querySelector("#btn-pomo-start-focus")
     ?.addEventListener("click", () => {
-      requestNotificationPermissionIfNeeded();
       const targetSnap = pomodoro.getSnapshot().target;
       if (targetSnap?.kind === "task") {
         const task = state.store.tasks.find((t) => t.id === targetSnap.id);
@@ -1605,7 +1615,6 @@ function bindPomodoroEvents(scope: HTMLElement): void {
     .querySelectorAll<HTMLButtonElement>("[data-pomo-start-break]")
     .forEach((btn) =>
       btn.addEventListener("click", () => {
-        requestNotificationPermissionIfNeeded();
         pomodoro.startBreak();
       })
     );
@@ -1859,11 +1868,26 @@ function closeImportModal(): void {
 }
 
 function openSettingsModal(): void {
-  state.draftConfig = structuredClone(state.config);
+  state.draftConfig = {
+    ...structuredClone(DEFAULT_CONFIG),
+    ...structuredClone(state.config),
+  };
+  state.draftAutostartEnabled = state.autostartEnabled;
   state.showApiKey = false;
   state.testResult = null;
   state.settingsOpen = true;
   render();
+  void Promise.all([
+    getAutostartEnabled().catch(() => false),
+    isTrayAvailable().catch(() => true),
+  ]).then(([enabled, trayOk]) => {
+    state.autostartEnabled = enabled;
+    state.trayAvailable = trayOk;
+    if (state.settingsOpen) {
+      state.draftAutostartEnabled = enabled;
+      render();
+    }
+  });
 }
 
 function closeSettingsModal(): void {
@@ -2248,13 +2272,6 @@ async function handleSaveHabit(): Promise<void> {
         : null;
 
   const reminderVal = draft.reminder_time.trim() || null;
-  if (
-    reminderVal &&
-    "Notification" in window &&
-    Notification.permission === "default"
-  ) {
-    void Notification.requestPermission().catch(() => {});
-  }
 
   draft.saving = true;
   draft.error = null;
@@ -2391,38 +2408,6 @@ function renderReminderToast(): void {
       state.activeReminderHabitId = null;
       renderReminderToast();
     });
-}
-
-function checkHabitReminders(): void {
-  const now = new Date();
-  const todayIso = getTodayISO(now);
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  const currentHHMM = `${hh}:${mm}`;
-
-  for (const habit of state.store.habits ?? []) {
-    if (!habit.reminder_time || habit.reminder_time !== currentHHMM) continue;
-    if (!isHabitScheduledOn(habit, now)) continue;
-    if (isHabitCompletedOn(habit, todayIso)) continue;
-
-    const notifyKey = `${todayIso}:${habit.id}:${habit.reminder_time}`;
-    if (notifiedHabitKeys.has(notifyKey)) continue;
-    notifiedHabitKeys.add(notifyKey);
-
-    state.activeReminderHabitId = habit.id;
-    renderReminderToast();
-
-    if ("Notification" in window && Notification.permission === "granted") {
-      try {
-        new Notification("Daijiro Tasks · Hábito", {
-          body: habit.name,
-        });
-      } catch {
-        // Ignora ambientes Linux sem daemon de notificação ativo
-      }
-    }
-    break;
-  }
 }
 
 async function handleParseLongText(): Promise<void> {
@@ -2589,6 +2574,13 @@ async function handleSaveSettings(): Promise<void> {
   try {
     await saveConfig(state.draftConfig);
     state.config = structuredClone(state.draftConfig);
+
+    if (state.draftAutostartEnabled !== state.autostartEnabled) {
+      const nextAuto = await setAutostartEnabled(state.draftAutostartEnabled);
+      state.autostartEnabled = nextAuto;
+      state.draftAutostartEnabled = nextAuto;
+    }
+
     state.settingsOpen = false;
     state.testResult = null;
     showToast("Configurações salvas.", "success");
@@ -2596,6 +2588,21 @@ async function handleSaveSettings(): Promise<void> {
     state.testResult = { ok: false, message: formatError(err) };
   } finally {
     state.isSavingConfig = false;
+    render();
+  }
+}
+
+async function handleTestSystemNotification(): Promise<void> {
+  if (state.testingNotification) return;
+  state.testingNotification = true;
+  render();
+  try {
+    await testSystemNotification();
+    showToast("Notificação de teste enviada.", "info");
+  } catch (err) {
+    showToast(`Falha ao enviar notificação: ${formatError(err)}`, "error");
+  } finally {
+    state.testingNotification = false;
     render();
   }
 }
@@ -5066,9 +5073,31 @@ function renderImportModal(): string {
   `;
 }
 
+function renderSettingsToggleRow(
+  id: string,
+  label: string,
+  checked: boolean,
+  disabled = false
+): string {
+  return `
+    <label class="settings-toggle-row${disabled ? " disabled" : ""}">
+      <span class="settings-toggle-label">${escapeHtml(label)}</span>
+      <input
+        type="checkbox"
+        class="settings-switch-input"
+        data-settings-toggle="${escapeHtml(id)}"
+        ${checked ? "checked" : ""}
+        ${disabled ? "disabled" : ""}
+      />
+      <span class="settings-switch" aria-hidden="true"></span>
+    </label>
+  `;
+}
+
 function renderSettingsModal(): string {
   if (!state.settingsOpen) return "";
-  const provider = state.draftConfig.provider;
+  const d = state.draftConfig;
+  const provider = d.provider;
 
   const fields =
     provider === "local"
@@ -5087,7 +5116,7 @@ function renderSettingsModal(): string {
                 class="text-input mono"
                 type="${state.showApiKey ? "text" : "password"}"
                 placeholder="AIza..."
-                value="${escapeHtml(state.draftConfig.gemini.api_key)}"
+                value="${escapeHtml(d.gemini.api_key)}"
                 autocomplete="off"
               />
               <button type="button" class="btn-secondary" id="btn-toggle-key">
@@ -5102,7 +5131,7 @@ function renderSettingsModal(): string {
               class="text-input mono"
               type="text"
               placeholder="gemini-2.5-flash"
-              value="${escapeHtml(state.draftConfig.gemini.model)}"
+              value="${escapeHtml(d.gemini.model)}"
             />
           </div>
         `
@@ -5114,7 +5143,7 @@ function renderSettingsModal(): string {
               class="text-input mono"
               type="text"
               placeholder="http://localhost:11434/api/chat"
-              value="${escapeHtml(state.draftConfig.ollama.url)}"
+              value="${escapeHtml(d.ollama.url)}"
             />
           </div>
           <div class="field">
@@ -5124,14 +5153,22 @@ function renderSettingsModal(): string {
               class="text-input mono"
               type="text"
               placeholder="llama3.2 ou qwen2.5"
-              value="${escapeHtml(state.draftConfig.ollama.model)}"
+              value="${escapeHtml(d.ollama.model)}"
             />
           </div>
         `;
 
+  const leadOptions: { val: number; label: string }[] = [
+    { val: 0, label: "Na hora" },
+    { val: 5, label: "5 min" },
+    { val: 10, label: "10 min" },
+    { val: 15, label: "15 min" },
+  ];
+  const notifyDisabled = !d.notifications_enabled;
+
   return `
     <div class="modal-backdrop" id="settings-backdrop">
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <div class="modal-header">
           <h2 class="modal-title" id="settings-title">Configurações</h2>
           <button type="button" class="icon-btn" id="btn-close-settings" aria-label="Fechar">×</button>
@@ -5149,6 +5186,96 @@ function renderSettingsModal(): string {
           </div>
 
           ${fields}
+
+          <section class="settings-section">
+            <div class="settings-section-head">
+              <span class="settings-section-title">Notificações e Sistema</span>
+              <button
+                type="button"
+                class="btn-secondary btn-xs"
+                id="btn-test-notification"
+                ${state.testingNotification ? "disabled" : ""}
+              >
+                ${state.testingNotification ? "Enviando..." : "Testar notificação"}
+              </button>
+            </div>
+
+            <div class="settings-group-card">
+              ${renderSettingsToggleRow(
+                "notifications_enabled",
+                "Notificações do sistema",
+                d.notifications_enabled
+              )}
+              <div class="settings-sublist${notifyDisabled ? " disabled" : ""}">
+                ${renderSettingsToggleRow(
+                  "notify_habits",
+                  "Lembretes de hábitos",
+                  d.notify_habits,
+                  notifyDisabled
+                )}
+                ${renderSettingsToggleRow(
+                  "notify_tasks",
+                  "Tarefas com horário marcado",
+                  d.notify_tasks,
+                  notifyDisabled
+                )}
+                <div class="settings-lead-row${notifyDisabled || !d.notify_tasks ? " disabled" : ""}">
+                  <span class="settings-lead-label">Antecedência das tarefas</span>
+                  <div class="lead-pills">
+                    ${leadOptions
+                      .map(
+                        (opt) => `
+                      <button
+                        type="button"
+                        class="lead-pill${d.task_reminder_lead_minutes === opt.val ? " active" : ""}"
+                        data-set-lead-min="${opt.val}"
+                        ${notifyDisabled || !d.notify_tasks ? "disabled" : ""}
+                      >${opt.label}</button>
+                    `
+                      )
+                      .join("")}
+                  </div>
+                </div>
+                ${renderSettingsToggleRow(
+                  "notify_pomodoro",
+                  "Fim de ciclos do Pomodoro",
+                  d.notify_pomodoro,
+                  notifyDisabled
+                )}
+              </div>
+            </div>
+
+            <div class="settings-group-card">
+              ${renderSettingsToggleRow(
+                "minimize_to_tray",
+                "Manter na bandeja ao fechar a janela",
+                state.trayAvailable ? d.minimize_to_tray : false,
+                !state.trayAvailable
+              )}
+              ${
+                !state.trayAvailable
+                  ? `<div class="settings-tray-note">Bandeja indisponível neste sistema. Instale libayatana-appindicator para manter o app em segundo plano.</div>`
+                  : ""
+              }
+              ${renderSettingsToggleRow(
+                "autostart",
+                "Iniciar com o sistema",
+                state.draftAutostartEnabled
+              )}
+              ${
+                state.draftAutostartEnabled
+                  ? `<div class="settings-sublist${!state.trayAvailable ? " disabled" : ""}">
+                      ${renderSettingsToggleRow(
+                        "start_minimized",
+                        "Iniciar minimizado na bandeja",
+                        state.trayAvailable ? d.start_minimized : false,
+                        !state.trayAvailable
+                      )}
+                    </div>`
+                  : ""
+              }
+            </div>
+          </section>
 
           ${
             state.testResult
@@ -6718,6 +6845,49 @@ function bindEvents(): void {
     });
 
     document
+      .getElementById("btn-test-notification")
+      ?.addEventListener("click", () => {
+        void handleTestSystemNotification();
+      });
+
+    document
+      .querySelectorAll<HTMLInputElement>("[data-settings-toggle]")
+      .forEach((chk) => {
+        chk.addEventListener("change", () => {
+          const key = chk.dataset.settingsToggle;
+          if (!key) return;
+          if (key === "autostart") {
+            state.draftAutostartEnabled = chk.checked;
+          } else if (key === "notifications_enabled") {
+            state.draftConfig.notifications_enabled = chk.checked;
+          } else if (key === "notify_habits") {
+            state.draftConfig.notify_habits = chk.checked;
+          } else if (key === "notify_tasks") {
+            state.draftConfig.notify_tasks = chk.checked;
+          } else if (key === "notify_pomodoro") {
+            state.draftConfig.notify_pomodoro = chk.checked;
+          } else if (key === "minimize_to_tray") {
+            state.draftConfig.minimize_to_tray = chk.checked;
+          } else if (key === "start_minimized") {
+            state.draftConfig.start_minimized = chk.checked;
+          }
+          render();
+        });
+      });
+
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-set-lead-min]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const val = Number.parseInt(btn.dataset.setLeadMin ?? "0", 10);
+          if (Number.isFinite(val)) {
+            state.draftConfig.task_reminder_lead_minutes = val;
+            render();
+          }
+        });
+      });
+
+    document
       .getElementById("btn-test-connection")
       ?.addEventListener("click", () => {
         void handleTestConnection();
@@ -6948,8 +7118,18 @@ async function bootstrap(): Promise<void> {
   });
   render();
   try {
-    const [config, store] = await Promise.all([loadConfig(), getStore()]);
-    state.config = config;
+    const [config, store, autostart, trayOk] = await Promise.all([
+      loadConfig(),
+      getStore(),
+      getAutostartEnabled().catch(() => false),
+      isTrayAvailable().catch(() => true),
+    ]);
+    state.config = {
+      ...structuredClone(DEFAULT_CONFIG),
+      ...config,
+    };
+    state.autostartEnabled = autostart;
+    state.trayAvailable = trayOk;
     state.store = {
       projects: store.projects ?? [],
       tasks: store.tasks ?? [],
@@ -6962,8 +7142,24 @@ async function bootstrap(): Promise<void> {
   render();
   updateTopPomodoroLine(pomodoro.getSnapshot());
   focusQuickInput();
-  checkHabitReminders();
-  window.setInterval(checkHabitReminders, 30_000);
+
+  void listen<{ kind: string; id: string; title: string; body: string }>(
+    "reminder-triggered",
+    (event) => {
+      const payload = event.payload;
+      if (!payload) return;
+      if (payload.kind === "habit") {
+        state.activeReminderHabitId = payload.id;
+        renderReminderToast();
+      } else {
+        showToast(`${payload.title} · ${payload.body}`, "info");
+      }
+    }
+  ).catch(() => {});
+
+  void listen("tray-quick-focus", () => {
+    openFreeFocusModal();
+  }).catch(() => {});
 }
 
 void bootstrap();

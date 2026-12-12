@@ -37,12 +37,15 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_LINUX_AYATANA_APPINDICATOR: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Daijiro Tasks ${{ github.ref_name }}'
           releaseBody: |
-            Baixe o arquivo para Linux abaixo em "Assets":
-            - `.AppImage`: `chmod +x Daijiro*.AppImage` e execute.
-            - `.deb` (Debian/Ubuntu/Mint): `sudo apt install ./daijiro-tasks_*.deb`.
+            Baixe o arquivo correspondente à sua distribuição Linux abaixo em **Assets**:
+            - **Debian, Ubuntu, Linux Mint, Pop!_OS, Zorin:** `.deb` (`sudo apt install ./Daijiro.Tasks_*.deb`)
+            - **Fedora, Nobara, openSUSE:** `.rpm` (`sudo dnf install ./Daijiro.Tasks-*.rpm` ou `sudo zypper install ./Daijiro.Tasks-*.rpm`)
+            - **Arch, CachyOS, Manjaro e outras distros:** `.AppImage` (`chmod +x Daijiro.Tasks_*.AppImage && ./Daijiro.Tasks_*.AppImage`)
           releaseDraft: false
           prerelease: false

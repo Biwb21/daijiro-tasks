@@ -11,63 +11,60 @@ Gerenciador de tarefas e hábitos minimalista para Linux, construído com **Taur
   - **Ollama** (modelo local)
 - **Módulo de Hábitos:** acompanhamento diário na visão *Hoje* e em tela dedicada, com frequência personalizada por dia da semana, 32 ícones, 18 cores, lembretes locais e 4 modos de medição (**Sim/Não**, **Contador**, **Duração** e **Valor**).
 - **Blocos arrastáveis com trava cronológica:** tarefas e hábitos unificados na linha do tempo de *Hoje* e *Em breve*, com animações suaves em GPU e trava automática para horários definidos.
-- **Timer / Pomodoro integrado:** gatilho `▶` direto em hábitos de duração e tarefas, barra compacta persistente com progresso 8-bit, Modo Foco expandido, aviso sonoro 8-bit e salvamento automático dos minutos focados.
+- **Quadro Kanban e Calendário Mensal:** alternador `Lista | Quadro` (colunas *Início*, *Em andamento* e *Concluído*) e grade mensal integrada com painel diário e reagendamento via arrasto.
+- **Timer / Pomodoro integrado e companheiro Daijiro:** gatilho `▶` direto em hábitos e tarefas, linha de progresso 8-bit no topo da janela, Modo Foco expandido e avatar pixel-art do Daijiro no rodapé.
+- **Notificações nativas, Bandeja e Autostart:** lembretes em segundo plano no Rust (mesmo com a janela fechada), ícone na bandeja do sistema e opção de iniciar com o sistema.
 - **Visual escuro confortável aos olhos:** paleta fosca inspirada no *Daijiro Ink*, sem `#ffffff` puro e com tipografia `VT323` no conteúdo.
 
 ## Instalação no Linux
 
 Baixe o pacote correspondente na aba [**Releases**](../../releases):
 
-### `.AppImage` (qualquer distribuição Linux)
+### Debian / Ubuntu / Linux Mint / Pop!_OS
 
 ```bash
-chmod +x Daijiro.Tasks_0.2.0_amd64.AppImage
-./Daijiro.Tasks_0.2.0_amd64.AppImage
+sudo apt install ./Daijiro.Tasks_*.deb
 ```
 
-### `.deb` (Ubuntu, Debian, Linux Mint, Pop!_OS)
+*(O `.deb` instala todas as dependências automaticamente.)*
+
+### Fedora / Nobara
 
 ```bash
-sudo apt install ./daijiro-tasks_0.2.0_amd64.deb
+sudo dnf install ./Daijiro.Tasks-*.rpm
 ```
 
-> Os nomes exatos dos arquivos podem variar conforme a versão da release.
+### openSUSE
+
+```bash
+sudo zypper install ./Daijiro.Tasks-*.rpm
+```
+
+### Arch / CachyOS / Manjaro / EndeavourOS (`.AppImage`)
+
+```bash
+chmod +x Daijiro.Tasks_*.AppImage
+./Daijiro.Tasks_*.AppImage
+```
+
+Caso prefira instalar manualmente as dependências de sistema no Arch (ou em qualquer distro suportada):
+
+```bash
+sudo pacman -S webkit2gtk-4.1 libayatana-appindicator
+# ou automaticamente pelo script do repositório:
+./scripts/install-deps.sh
+```
+
+> **Dica para GNOME:** no ambiente GNOME, é necessário ter a extensão **AppIndicator and KStatusNotifierItem Support** ativa para que o ícone da bandeja apareça na barra superior.
 
 ## Desenvolvimento local
 
 ### 1. Dependências do sistema (Linux)
 
-**Ubuntu / Debian:**
+Use o script universal para instalar automaticamente todas as dependências de compilação da sua distribuição (Ubuntu/Debian, Arch/CachyOS/Manjaro, Fedora/Nobara ou openSUSE):
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev \
-  build-essential \
-  curl \
-  wget \
-  file \
-  libxdo-dev \
-  libssl-dev \
-  libayatana-appindicator3-dev \
-  librsvg2-dev \
-  patchelf
-```
-
-**Arch Linux:**
-
-```bash
-sudo pacman -S --needed \
-  webkit2gtk-4.1 \
-  base-devel \
-  curl \
-  wget \
-  file \
-  openssl \
-  appmenu-gtk-module \
-  libappindicator-gtk3 \
-  librsvg \
-  xdotool
+./scripts/install-deps.sh --dev
 ```
 
 Também é necessário ter **Rust** (`rustup`) e **Node.js 20+** instalados.
@@ -82,9 +79,9 @@ npm run tauri dev
 Outros comandos úteis:
 
 ```bash
-npm test              # Testes do parser de linguagem natural e hábitos
+npm test              # Testes do parser, hábitos, Pomodoro, Kanban e calendário
 npm run build         # Verificação TypeScript + bundle Vite
-npm run tauri build   # Gera os pacotes .deb e .AppImage localmente
+npm run tauri build   # Gera os pacotes .deb, .rpm e .AppImage localmente
 ```
 
 ## Licença

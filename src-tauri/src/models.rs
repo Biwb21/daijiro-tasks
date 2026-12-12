@@ -237,7 +237,7 @@ impl Default for OllamaConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub provider: ProviderKind,
@@ -245,6 +245,41 @@ pub struct AppConfig {
     pub gemini: GeminiConfig,
     #[serde(default)]
     pub ollama: OllamaConfig,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_habits: bool,
+    #[serde(default = "default_true")]
+    pub notify_tasks: bool,
+    #[serde(default = "default_true")]
+    pub notify_pomodoro: bool,
+    #[serde(default)]
+    pub task_reminder_lead_minutes: u32,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::default(),
+            gemini: GeminiConfig::default(),
+            ollama: OllamaConfig::default(),
+            notifications_enabled: true,
+            notify_habits: true,
+            notify_tasks: true,
+            notify_pomodoro: true,
+            task_reminder_lead_minutes: 0,
+            minimize_to_tray: true,
+            start_minimized: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn default_priority() -> u8 {
