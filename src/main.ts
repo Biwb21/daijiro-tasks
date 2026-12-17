@@ -15,11 +15,13 @@ import {
   deleteReadingGoal,
   deleteTask,
   getAutostartEnabled,
+  getPendingInkTasks,
   getReadingProgress,
   getStore,
   isTrayAvailable,
   loadConfig,
   logHabit,
+  markInkTasksImported,
   moveTaskStatus,
   openInBluePages,
   parseLongText,
@@ -117,6 +119,11 @@ import {
   computeReadingGoalStatus,
   getReadingBookTitle,
 } from "./readingGoals";
+import {
+  filterPendingInkTasks,
+  formatInkImportToast,
+  formatInkOriginNote,
+} from "./daijiroInkSync";
 import type {
   AppConfig,
   BluePagesSync,
@@ -126,6 +133,7 @@ import type {
   HabitFrequencyMode,
   HabitMeasureType,
   ImportMode,
+  InkSyncTask,
   Priority,
   Project,
   ProviderKind,
@@ -2858,6 +2866,91 @@ async function handleOpenTaskBook(taskId: string): Promise<void> {
     );
   } catch (err) {
     showToast(formatError(err), "error");
+  }
+}
+
+let inkSyncInFlight = false;
+let inkSyncPendingRerun = false;
+const processedInkTaskIds = new Set<string>();
+
+async function syncPendingInkTasks(): Promise<void> {
+  if (inkSyncInFlight) {
+    inkSyncPendingRerun = true;
+    return;
+  }
+  inkSyncInFlight = true;
+  try {
+    const rawItems = await getPendingInkTasks();
+    const pending = filterPendingInkTasks(rawItems, processedInkTaskIds);
+    if (pending.length === 0) return;
+
+    const inputs: CreateTaskInput[] = [];
+    const importedIds: string[] = [];
+
+    for (const item of pending) {
+      const parsed = parseQuickTask(item.text);
+
+      let projectId: string | null = null;
+      if (parsed.project_name) {
+        const existingProj = findProjectByName(parsed.project_name);
+        if (existingProj) {
+          projectId = existingProj.id;
+        } else {
+          try {
+            const createdProj = await createProject({
+              name: parsed.project_name,
+            });
+            state.store.projects.push(createdProj);
+            projectId = createdProj.id;
+          } catch (err) {
+            console.error("[daijiro-ink] Erro ao criar projeto:", err);
+          }
+        }
+      }
+
+      const title = parsed.title || item.text;
+      inputs.push({
+        title,
+        notes: formatInkOriginNote(item.source_note),
+        due_date: parsed.due_date,
+        due_time: parsed.due_time,
+        project_id: projectId,
+        priority: parsed.priority,
+        recurrence: parsed.recurrence,
+      });
+      importedIds.push(item.id);
+    }
+
+    if (inputs.length === 0) return;
+
+    const createdTasks = await createTasksBatch(inputs);
+    state.store.tasks.push(...createdTasks);
+    for (const id of importedIds) {
+      processedInkTaskIds.add(id);
+    }
+
+    try {
+      await markInkTasksImported(importedIds);
+    } catch (err) {
+      console.error(
+        "[daijiro-ink] Falha ao marcar tarefas como importadas:",
+        err
+      );
+    }
+
+    render();
+    showToast(
+      formatInkImportToast(createdTasks.map((t) => t.title)),
+      "info"
+    );
+  } catch (err) {
+    console.error("[daijiro-ink] Erro ao sincronizar tarefas:", err);
+  } finally {
+    inkSyncInFlight = false;
+    if (inkSyncPendingRerun) {
+      inkSyncPendingRerun = false;
+      void syncPendingInkTasks();
+    }
   }
 }
 
@@ -8541,6 +8634,7 @@ async function bootstrap(): Promise<void> {
       reading_goals: store.reading_goals ?? [],
     };
     await reconcileBluePagesSync(readingSync);
+    await syncPendingInkTasks();
   } catch (err) {
     showToast(`Falha ao carregar dados locais: ${formatError(err)}`, "error");
   }
@@ -8552,6 +8646,10 @@ async function bootstrap(): Promise<void> {
     if (event.payload) {
       void reconcileBluePagesSync(event.payload);
     }
+  }).catch(() => {});
+
+  void listen<InkSyncTask[]>("daijiro-ink-sync", () => {
+    void syncPendingInkTasks();
   }).catch(() => {});
 
   void listen<{ kind: string; id: string; title: string; body: string }>(

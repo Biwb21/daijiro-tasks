@@ -45,7 +45,18 @@ import {
   formatReadingPercentPtBr,
   getReadingBookTitle,
 } from "./readingGoals.ts";
-import type { BluePagesSync, Habit, ReadingGoal, Task } from "./types.ts";
+import {
+  filterPendingInkTasks,
+  formatInkImportToast,
+  formatInkOriginNote,
+} from "./daijiroInkSync.ts";
+import type {
+  BluePagesSync,
+  Habit,
+  InkSyncTask,
+  ReadingGoal,
+  Task,
+} from "./types.ts";
 
 // Data de referência fixa: Domingo, 6 de dezembro de 2026 às 10:00
 const REF_DATE = new Date(2026, 11, 6, 10, 0, 0);
@@ -846,5 +857,40 @@ describe("readingGoals (Seção Leituras)", () => {
       todayISO
     );
     assert.equal(done.completed, true);
+  });
+});
+
+describe("daijiroInkSync (Integração Daijiro Ink)", () => {
+  it("filtra apenas tarefas pending não processadas e evita duplicatas", () => {
+    const processed = new Set<string>(["ink-done"]);
+    const raw: InkSyncTask[] = [
+      { id: "ink-1", text: "Revisar física amanhã 19h #ifam p1", source_note: "Física.md", status: "pending" },
+      { id: "ink-1", text: "Duplicata no lote", status: "pending" },
+      { id: "ink-2", text: "Já importada", status: "imported" },
+      { id: "ink-done", text: "Processada antes", status: "pending" },
+      { id: "ink-empty", text: "   ", status: "pending" },
+    ];
+    const filtered = filterPendingInkTasks(raw, processed);
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].id, "ink-1");
+    assert.equal(formatInkOriginNote(filtered[0].source_note), "origem: Física.md");
+    assert.equal(formatInkOriginNote(null), "origem: Daijiro Ink");
+    assert.equal(
+      formatInkImportToast(["Revisar física"]),
+      'Nova tarefa do Daijiro Ink: "Revisar física"'
+    );
+    assert.equal(
+      formatInkImportToast(["A", "B"]),
+      "2 novas tarefas importadas do Daijiro Ink."
+    );
+  });
+
+  it("extrai data, hora, #projeto e prioridade do texto vindo do Daijiro Ink via Motor Local PT-BR", () => {
+    const parsed = parseQuickTask("Revisar capítulo 3 amanhã 19h #estudos p1", REF_DATE);
+    assert.equal(parsed.title, "Revisar capítulo 3");
+    assert.equal(parsed.due_date, "2026-12-07");
+    assert.equal(parsed.due_time, "19:00");
+    assert.equal(parsed.project_name, "estudos");
+    assert.equal(parsed.priority, 1);
   });
 });

@@ -118,6 +118,14 @@ export interface BluePagesSync {
   books: Record<string, BluePagesBook>;
 }
 
+export interface InkSyncTask {
+  id: string;
+  text: string;
+  source_note?: string | null;
+  created_at?: string | null;
+  status: string;
+}
+
 export type ReadingGoalType = "daily" | "deadline";
 
 export interface ReadingGoal {

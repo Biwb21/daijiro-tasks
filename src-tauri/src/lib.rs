@@ -5,6 +5,7 @@ use tauri::{Emitter, Manager, WindowEvent};
 mod audio;
 mod blue_pages;
 mod commands;
+mod daijiro_ink;
 mod error;
 mod llm;
 mod models;
@@ -123,6 +124,7 @@ pub fn run() {
 
             notifications::spawn_reminder_scheduler(app.handle().clone());
             blue_pages::spawn_watcher(app.handle().clone());
+            daijiro_ink::spawn_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -183,6 +185,8 @@ pub fn run() {
             audio::play_sound,
             blue_pages::get_reading_progress,
             blue_pages::open_in_blue_pages,
+            daijiro_ink::get_pending_ink_tasks,
+            daijiro_ink::mark_ink_tasks_imported,
             notifications::send_system_notification,
             notifications::test_system_notification,
         ])

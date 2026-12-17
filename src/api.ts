@@ -8,6 +8,7 @@ import type {
   CreateTaskInput,
   Habit,
   ImportMode,
+  InkSyncTask,
   ParsedLongText,
   Project,
   ReadingGoal,
@@ -188,6 +189,14 @@ export async function playSoundNative(kind: SoundKind): Promise<void> {
 
 export async function getReadingProgress(): Promise<BluePagesSync> {
   return invoke<BluePagesSync>("get_reading_progress");
+}
+
+export async function getPendingInkTasks(): Promise<InkSyncTask[]> {
+  return invoke<InkSyncTask[]>("get_pending_ink_tasks");
+}
+
+export async function markInkTasksImported(ids: string[]): Promise<number> {
+  return invoke<number>("mark_ink_tasks_imported", { ids });
 }
 
 export async function openInBluePages(
