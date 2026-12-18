@@ -2871,6 +2871,7 @@ async function handleOpenTaskBook(taskId: string): Promise<void> {
 
 let inkSyncInFlight = false;
 let inkSyncPendingRerun = false;
+let lastInkFocusCheckMs = 0;
 const processedInkTaskIds = new Set<string>();
 
 async function syncPendingInkTasks(): Promise<void> {
@@ -2924,6 +2925,13 @@ async function syncPendingInkTasks(): Promise<void> {
     if (inputs.length === 0) return;
 
     const createdTasks = await createTasksBatch(inputs);
+    if (createdTasks.length !== importedIds.length) {
+      console.error(
+        `[daijiro-ink] Contagem inesperada ao salvar lote: esperado ${importedIds.length}, salvo ${createdTasks.length}.`
+      );
+      return;
+    }
+
     state.store.tasks.push(...createdTasks);
     for (const id of importedIds) {
       processedInkTaskIds.add(id);
@@ -8633,7 +8641,9 @@ async function bootstrap(): Promise<void> {
       daily_order: store.daily_order ?? {},
       reading_goals: store.reading_goals ?? [],
     };
-    await reconcileBluePagesSync(readingSync);
+    await reconcileBluePagesSync(readingSync).catch((err) => {
+      console.error("[blue-pages] Erro na reconciliação inicial:", err);
+    });
     await syncPendingInkTasks();
   } catch (err) {
     showToast(`Falha ao carregar dados locais: ${formatError(err)}`, "error");
@@ -8651,6 +8661,13 @@ async function bootstrap(): Promise<void> {
   void listen<InkSyncTask[]>("daijiro-ink-sync", () => {
     void syncPendingInkTasks();
   }).catch(() => {});
+
+  window.addEventListener("focus", () => {
+    const nowMs = Date.now();
+    if (nowMs - lastInkFocusCheckMs < 1500) return;
+    lastInkFocusCheckMs = nowMs;
+    void syncPendingInkTasks();
+  });
 
   void listen<{ kind: string; id: string; title: string; body: string }>(
     "reminder-triggered",

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
-use notify::{Event, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -14,10 +14,6 @@ const SYNC_DIR_NAME: &str = "daijiro";
 const SYNC_FILE_NAME: &str = "daijiro_ink_sync.json";
 
 static INK_SYNC_LOCK: Mutex<()> = Mutex::new(());
-
-fn default_version() -> u32 {
-    1
-}
 
 fn default_status() -> String {
     "pending".to_string()
@@ -32,34 +28,25 @@ pub struct InkSyncTask {
     #[serde(default)]
     pub source_note: Option<String>,
     #[serde(default)]
-    pub created_at: Option<String>,
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<serde_json::Value>,
     #[serde(default = "default_status")]
     pub status: String,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaijiroInkSync {
-    #[serde(default = "default_version")]
-    pub version: u32,
     #[serde(default)]
-    pub updated_at: Option<String>,
+    pub version: Option<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: Option<serde_json::Value>,
     #[serde(default, alias = "items")]
     pub tasks: Vec<InkSyncTask>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
-}
-
-impl Default for DaijiroInkSync {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            updated_at: None,
-            tasks: Vec::new(),
-            extra: HashMap::new(),
-        }
-    }
 }
 
 pub fn sync_dir() -> Option<PathBuf> {
@@ -71,17 +58,25 @@ pub fn sync_file_path() -> Option<PathBuf> {
 }
 
 pub fn parse_sync_json(raw: &str) -> Option<DaijiroInkSync> {
-    if let Ok(sync) = serde_json::from_str::<DaijiroInkSync>(raw) {
-        return Some(sync);
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    if clean.is_empty() {
+        return Some(DaijiroInkSync::default());
     }
-    serde_json::from_str::<Vec<InkSyncTask>>(raw)
-        .ok()
-        .map(|tasks| DaijiroInkSync {
-            version: 1,
-            updated_at: None,
-            tasks,
-            extra: HashMap::new(),
-        })
+    match serde_json::from_str::<DaijiroInkSync>(clean) {
+        Ok(sync) => Some(sync),
+        Err(obj_err) => match serde_json::from_str::<Vec<InkSyncTask>>(clean) {
+            Ok(tasks) => Some(DaijiroInkSync {
+                tasks,
+                ..Default::default()
+            }),
+            Err(arr_err) => {
+                eprintln!(
+                    "[daijiro-ink] Erro ao fazer parse de daijiro_ink_sync.json: {obj_err} | fallback array: {arr_err}"
+                );
+                None
+            }
+        },
+    }
 }
 
 fn extract_pending(sync: DaijiroInkSync) -> Vec<InkSyncTask> {
@@ -99,7 +94,13 @@ fn read_pending_from_path(path: &Path) -> Option<Vec<InkSyncTask>> {
     if !path.exists() {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            eprintln!("[daijiro-ink] Erro ao ler {}: {err}", path.display());
+            return None;
+        }
+    };
     let parsed = parse_sync_json(&raw)?;
     Some(extract_pending(parsed))
 }
@@ -201,9 +202,17 @@ fn event_touches_sync_file(paths: &[PathBuf]) -> bool {
     paths.iter().any(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
-            .map(|name| name == SYNC_FILE_NAME)
+            .map(|name| name == SYNC_FILE_NAME || name.starts_with("daijiro_ink_sync."))
             .unwrap_or(false)
     })
+}
+
+fn is_relevant_event(ev: &Event) -> bool {
+    let kind_ok = matches!(
+        ev.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any | EventKind::Other
+    );
+    kind_ok && event_touches_sync_file(&ev.paths)
 }
 
 pub fn spawn_watcher(app: AppHandle) {
@@ -244,12 +253,12 @@ pub fn spawn_watcher(app: AppHandle) {
                 Err(_) => break,
             };
 
-            let mut relevant = matches!(&first, Ok(ev) if event_touches_sync_file(&ev.paths));
+            let mut relevant = matches!(&first, Ok(ev) if is_relevant_event(ev));
 
-            // Pequena janela de debounce para absorver sequência .tmp -> rename
-            std::thread::sleep(Duration::from_millis(60));
+            // Janela de debounce para absorver sequência .tmp -> rename
+            std::thread::sleep(Duration::from_millis(80));
             while let Ok(next_ev) = rx.try_recv() {
-                if matches!(&next_ev, Ok(ev) if event_touches_sync_file(&ev.paths)) {
+                if matches!(&next_ev, Ok(ev) if is_relevant_event(ev)) {
                     relevant = true;
                 }
             }
@@ -292,9 +301,16 @@ mod tests {
           "tasks": [
             {
               "id": "ink-1",
-              "text": "Revisar capítulo 3 amanhã 19h #estudos p1",
-              "source_note": "Notas de Aula.md",
-              "created_at": "2026-12-17T17:59:00Z",
+              "text": "Modificar o daijiro ink",
+              "source_note": "Dia 17 de Dezembro de 2026",
+              "source_path": "/home/user/Dia 17 de Dezembro de 2026.md",
+              "created_at": "1797546794",
+              "status": "pending"
+            },
+            {
+              "id": "ink-num",
+              "text": "Com timestamp numérico",
+              "created_at": 1797546794,
               "status": "pending"
             },
             {
@@ -306,12 +322,19 @@ mod tests {
         }"#;
 
         let parsed = parse_sync_json(raw).expect("valid ink contract must parse");
-        assert_eq!(parsed.version, 1);
-        assert_eq!(parsed.tasks.len(), 2);
+        assert_eq!(parsed.tasks.len(), 3);
         let pending = extract_pending(parsed);
-        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].id, "ink-1");
-        assert_eq!(pending[0].source_note.as_deref(), Some("Notas de Aula.md"));
+        assert_eq!(
+            pending[0].source_note.as_deref(),
+            Some("Dia 17 de Dezembro de 2026")
+        );
+        assert_eq!(
+            pending[0].source_path.as_deref(),
+            Some("/home/user/Dia 17 de Dezembro de 2026.md")
+        );
+        assert_eq!(pending[1].id, "ink-num");
 
         let alias_raw = r#"{"items":[{"id":"ink-3","text":"Comprar café","status":"pending"}]}"#;
         let alias_parsed = parse_sync_json(alias_raw).expect("items alias must parse");
@@ -322,10 +345,32 @@ mod tests {
 
     #[test]
     fn filters_ink_sync_filename_across_atomic_rename_paths() {
-        assert!(event_touches_sync_file(&[
-            PathBuf::from("/home/u/.local/share/daijiro/daijiro_ink_sync.json.tmp"),
-            PathBuf::from("/home/u/.local/share/daijiro/daijiro_ink_sync.json"),
-        ]));
+        use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RenameMode};
+
+        let create_ev = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![PathBuf::from("/home/u/.local/share/daijiro/daijiro_ink_sync.json")],
+            attrs: Default::default(),
+        };
+        let modify_ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            paths: vec![PathBuf::from("/home/u/.local/share/daijiro/daijiro_ink_sync.json")],
+            attrs: Default::default(),
+        };
+        let rename_ev = Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            paths: vec![PathBuf::from("/home/u/.local/share/daijiro/daijiro_ink_sync.json.tmp")],
+            attrs: Default::default(),
+        };
+        let access_ev = Event {
+            kind: EventKind::Access(AccessKind::Read),
+            paths: vec![PathBuf::from("/home/u/.local/share/daijiro/daijiro_ink_sync.json")],
+            attrs: Default::default(),
+        };
+        assert!(is_relevant_event(&create_ev));
+        assert!(is_relevant_event(&modify_ev));
+        assert!(is_relevant_event(&rename_ev));
+        assert!(!is_relevant_event(&access_ev));
         assert!(!event_touches_sync_file(&[PathBuf::from(
             "/home/u/.local/share/daijiro/blue_pages_sync.json"
         )]));

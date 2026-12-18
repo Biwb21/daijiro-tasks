@@ -122,7 +122,8 @@ export interface InkSyncTask {
   id: string;
   text: string;
   source_note?: string | null;
-  created_at?: string | null;
+  source_path?: string | null;
+  created_at?: string | number | null;
   status: string;
 }
 
